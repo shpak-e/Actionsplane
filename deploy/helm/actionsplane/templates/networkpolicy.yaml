@@ -192,11 +192,11 @@ spec:
         - namespaceSelector:
             matchLabels: {{- toYaml $ingressNs | nindent 14 }}
       ports:
-        - { protocol: TCP, port: 80 }
+        - { protocol: TCP, port: 8080 }  # the POD port (unprivileged nginx), not the Service's :80
     {{- else }}
     # Permissive default (port-scoped, any peer) — see the api policy comment.
     - ports:
-        - { protocol: TCP, port: 80 }
+        - { protocol: TCP, port: 8080 }
     {{- end }}
   egress:
     - to:

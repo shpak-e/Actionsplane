@@ -164,7 +164,8 @@ spec:
       ports:
         - { protocol: TCP, port: 5432 }
 ---
-# Frontend (nginx): reachable on 80 (Ingress); egress to the API on 8000 only.
+# Frontend (nginx): reachable on 8080 (Ingress) — the POD port of the unprivileged nginx, not the
+# Service's :80; NetworkPolicy ports always match the pod side. Egress to the API on 8000 only.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -176,7 +177,7 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     - ports:
-        - { protocol: TCP, port: 80 }
+        - { protocol: TCP, port: 8080 }
   egress:
     - to:
         - podSelector: { matchLabels: { app: actionsplane-api } }

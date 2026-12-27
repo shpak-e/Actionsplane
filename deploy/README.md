@@ -68,9 +68,25 @@ gh attestation verify oci://ghcr.io/shpak-e/actionsplane-api:0.1.0 --owner shpak
 The full local sandbox. Builds every image from your checkout and runs the migration on startup.
 
 ```sh
-docker compose -f deploy/docker-compose.full.yml up --build
+cp .env.example .env              # set POSTGRES_PASSWORD + REDIS_PASSWORD (openssl rand -hex 24)
+docker compose --env-file .env -f deploy/docker-compose.full.yml up --build
 open http://localhost:3001        # dashboard
 ```
+
+Both Compose stacks **refuse to start without `POSTGRES_PASSWORD` and `REDIS_PASSWORD`** — no
+baked-in credentials for anything that might be left running. Keep them URL-safe (they're embedded
+in the DB/Redis URLs). `--env-file .env` matters when running from the repo root: without it
+Compose reads only `deploy/.env`.
+
+> **Upgrading an existing stack?** The old files hardcoded the Postgres password `actionsplane`,
+> and Postgres only applies `POSTGRES_PASSWORD` when it first initialises the `pgdata` volume. Set
+> `POSTGRES_PASSWORD=actionsplane` to keep using that volume, or `ALTER USER actionsplane PASSWORD
+> '…'` first and then change it.
+
+**Network exposure.** Every published port binds to `127.0.0.1`. The dashboard's nginx proxies
+`/api` to the API, so publishing `:3001` on all interfaces would re-expose the loopback-only API to
+the LAN. To reach the UI from another machine, set an operate token (`ACTIONSPLANE_API_TOKEN`) and
+then `ACTIONSPLANE_BIND=0.0.0.0` — or, better, keep loopback and front it with a TLS reverse proxy.
 
 Optional demo data (no GitHub App needed): `PYTHONPATH=src python scripts/seed_local.py`.
 
@@ -81,25 +97,26 @@ Pulls the published images instead of building, and (optionally) **auto-reloads*
 5 minutes and rolls any updated container.
 
 ```sh
-docker compose -f deploy/docker-compose.ghcr.yml pull
-docker compose -f deploy/docker-compose.ghcr.yml up -d
+cp .env.example .env              # set POSTGRES_PASSWORD + REDIS_PASSWORD (see section A)
+docker compose --env-file .env -f deploy/docker-compose.ghcr.yml pull
+docker compose --env-file .env -f deploy/docker-compose.ghcr.yml up -d
 open http://localhost:3001
 ```
 
 Pin a version instead of tracking `edge`:
 ```sh
-ACTIONSPLANE_TAG=0.1.0 docker compose -f deploy/docker-compose.ghcr.yml up -d
+ACTIONSPLANE_TAG=0.1.0 docker compose --env-file .env -f deploy/docker-compose.ghcr.yml up -d
 ```
 
 Turn auto-reload off (update by hand with `pull && up -d` instead):
 ```sh
-docker compose -f deploy/docker-compose.ghcr.yml up -d --scale watchtower=0
+docker compose --env-file .env -f deploy/docker-compose.ghcr.yml up -d --scale watchtower=0
 ```
 
-Configuration (GitHub App, offline mode, Redis password, API token) is identical to the full stack —
-set the vars in a `.env` file and pass `--env-file deploy/.env`, or export them before `up`. See the
-header of [`docker-compose.full.yml`](docker-compose.full.yml) and [`.env.example`](../.env.example)
-for the full list.
+Configuration (credentials, bind address, GitHub App, offline mode, API token) is identical to the
+full stack — set the vars in the `.env` you pass with `--env-file`, or export them before `up`. See
+the header of [`docker-compose.full.yml`](docker-compose.full.yml) and
+[`.env.example`](../.env.example) for the full list.
 
 ## C. Kubernetes — kustomize
 
@@ -127,6 +144,13 @@ helm install actionsplane deploy/helm/actionsplane \
   --set image.tag=0.1.0                      # or leave the default "edge"
 ```
 
+The Alembic migration is a Helm hook: **post-install** (on a first install the bundled Postgres
+and the chart's ConfigMap don't exist until the release's resources are created, so a pre-install
+hook would wait forever) and **pre-upgrade** (the new schema lands before new pods roll out). On a
+first install the app pods therefore start a few seconds before the tables exist — they don't touch
+the DB at startup and `/healthz` is DB-free, so they come up Ready and serve normally once the hook
+completes.
+
 **Auto-update** (opt-in): if [Keel](https://keel.sh) is installed in the cluster, enable the
 annotations and it will watch GHCR and redeploy when the tracked tag's digest changes — the k8s
 equivalent of Compose's Watchtower:
@@ -141,7 +165,14 @@ helm upgrade actionsplane deploy/helm/actionsplane --reuse-values \
 ## Hardening (all k8s paths, on by default)
 
 - Pods run **non-root**, `readOnlyRootFilesystem: true`, all Linux capabilities dropped, writable
-  `/tmp` only.
+  `/tmp` only (plus `/var/cache/nginx` for the frontend). The frontend image is
+  `nginx-unprivileged` (uid 101) listening on **8080**; its Service stays on :80.
+- The frontend's nginx sends a strict **Content-Security-Policy** (scripts from self + one
+  hash-pinned inline script, no `unsafe-inline`/`eval`; `frame-ancestors 'none'`), plus
+  `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`. The
+  operate token lives in the browser's localStorage, so XSS or clickjacking = fleet write access.
+  If you edit the inline `<script>` in `frontend/index.html`, update its hash in
+  `deploy/docker/nginx.conf` (CI checks they match).
 - **Default-deny NetworkPolicies** (enforced by a policy-capable CNI); scope ingress to your
   controller's namespace via `networkPolicy.ingressControllerNamespaceSelector`.
 - **Redis auth** required; **Ingress TLS** on by default (cert-manager assumed).

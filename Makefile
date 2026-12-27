@@ -29,7 +29,7 @@ logs: ## Tail dev-stack logs
 	$(COMPOSE) logs -f
 
 up-full: ## Start the full stack in Docker (PG+Redis+migrate+api+ingestor+worker)
-	docker compose -f deploy/docker-compose.full.yml up --build
+	docker compose --env-file .env -f deploy/docker-compose.full.yml up --build  # .env supplies POSTGRES_PASSWORD/REDIS_PASSWORD
 
 seed: ## Seed a demo installation/repos/runs so the API/UI aren't empty (no GitHub needed)
 	PYTHONPATH=src $(PY) python scripts/seed_local.py

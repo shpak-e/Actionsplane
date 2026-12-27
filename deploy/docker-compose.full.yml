@@ -1,7 +1,18 @@
 # Full local sandbox — brings up Postgres + Redis + all three app processes and runs the
 # DB migration once on startup. From the project root:
 #
-#   docker compose -f deploy/docker-compose.full.yml up --build
+#   cp .env.example .env    # then set POSTGRES_PASSWORD + REDIS_PASSWORD (URL-safe, e.g. `openssl rand -hex 24`)
+#   docker compose --env-file .env -f deploy/docker-compose.full.yml up --build
+#
+# `--env-file .env` is required when running from the root: compose otherwise reads only
+# deploy/.env. The stack refuses to start without POSTGRES_PASSWORD / REDIS_PASSWORD — there are
+# no baked-in default credentials for anything that may be left running.
+#
+# Every published port binds to 127.0.0.1. The frontend's nginx proxies /api to the API, so
+# publishing :3001 on 0.0.0.0 would re-expose the (loopback-only) API to the LAN through it — in
+# tokenless open mode that's the read model and, with bulk edits on, the write path. To reach the
+# UI from another machine set ACTIONSPLANE_BIND=0.0.0.0 deliberately (set an operate token first),
+# or better, front it with a TLS reverse proxy.
 #
 # Then poke at it:
 #   curl localhost:8000/healthz                 # API liveness
@@ -14,10 +25,13 @@
 # Build context is the project root so the Dockerfile can COPY src/, migrations/, etc.
 
 x-app-env: &app-env
-  ACTIONSPLANE_DATABASE_URL: postgresql+asyncpg://actionsplane:actionsplane@postgres:5432/actionsplane
+  # Both passwords are interpolated into URLs, so they must be URL-safe (hex/alnum) — a `@`, `/`
+  # or `:` would corrupt the URL. `:?` makes compose fail fast with the message instead of booting
+  # with a guessable default.
+  ACTIONSPLANE_DATABASE_URL: postgresql+asyncpg://actionsplane:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/actionsplane
   # Redis requires auth (review 4, H-1) — password in the URL, `redis://:<password>@host` form.
-  # Override with REDIS_PASSWORD in your shell/.env; must match the redis service below.
-  ACTIONSPLANE_REDIS_URL: redis://:${REDIS_PASSWORD:-actionsplane}@redis:6379/0
+  # Same REDIS_PASSWORD as the redis service below.
+  ACTIONSPLANE_REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379/0
   # --- optional: set these to connect a real GitHub App ---
   # ACTIONSPLANE_GITHUB_APP_ID: "123456"
   # ACTIONSPLANE_GITHUB_APP_PRIVATE_KEY_PATH: /secrets/app.pem
@@ -36,7 +50,10 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: actionsplane
-      POSTGRES_PASSWORD: actionsplane
+      # Applied only when the pgdata volume is first initialised. On an existing volume, changing
+      # it here does NOT change the DB password — keep the old value (the previous default was
+      # `actionsplane`) or `ALTER USER actionsplane PASSWORD '…'` first.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: actionsplane
     # Bind to loopback only — the dev DB must not be reachable from the LAN (review 4, N6).
     ports:
@@ -53,10 +70,10 @@ services:
     image: redis:7-alpine
     # Require auth (review 4, H-1): an open Redis lets anything that can reach the port enqueue
     # arq jobs (bypassing the webhook HMAC boundary) and forge SSE envelopes.
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-actionsplane}"]
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"]
     environment:
       # Lets the healthcheck's redis-cli authenticate without putting the password on the cmdline.
-      REDISCLI_AUTH: ${REDIS_PASSWORD:-actionsplane}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     # Loopback only — same reasoning as Postgres (review 4, N6).
     ports:
       - "127.0.0.1:6379:6379"
@@ -84,8 +101,10 @@ services:
     environment: *app-env
     command:
       ["uvicorn", "actionsplane.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    # Loopback only, as in docker-compose.ghcr.yml: the frontend reaches the API over the Docker
+    # network (the actionsplane-api alias); this host port is for curl / Swagger on this machine.
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     # Alias so the frontend's nginx.conf (written for the k8s service name) resolves here too.
     networks:
       default:
@@ -104,8 +123,10 @@ services:
     environment: *app-env
     command:
       ["uvicorn", "actionsplane.ingestor.app:app", "--host", "0.0.0.0", "--port", "8001"]
+    # Loopback only — a webhook tunnel / reverse proxy on this host forwards to it; GitHub never
+    # needs the raw port on the LAN.
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -126,12 +147,14 @@ services:
 
   # React dashboard (nginx serving the Vite build, proxying /api + SSE to the api service).
   # Open http://localhost:3001 once it's up. (3000 is left free for sibling projects.)
+  # Container port is 8080 (unprivileged nginx can't bind :80). Host binding defaults to loopback
+  # — see the header for why, and ACTIONSPLANE_BIND for the deliberate override.
   frontend:
     build:
       context: ..
       dockerfile: deploy/docker/Dockerfile.frontend
     ports:
-      - "3001:80"
+      - "${ACTIONSPLANE_BIND:-127.0.0.1}:3001:8080"
     depends_on:
       - api
 

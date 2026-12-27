@@ -1,11 +1,28 @@
 {{- if .Values.migrate.enabled }}
+# Alembic migration, run by Helm as a hook.
+#
+# Why post-install (not pre-install): on a FIRST install nothing in this chart exists yet when a
+# pre-install hook runs — not the bundled Postgres StatefulSet the init container waits for, and
+# not the ConfigMap this Job's envFrom references — so a pre-install hook blocks until the Helm
+# timeout and the install fails. As post-install it runs after the release's resources are created
+# (and, with --wait, ready — which doesn't depend on the schema: /healthz is DB-free).
+#
+# Why still pre-upgrade: on an upgrade the previous release's Postgres, ConfigMap and the
+# out-of-band Secret all exist, so the hook can run BEFORE the new api/worker roll out and new code
+# never meets an old schema. (It sees the prior release's ConfigMap; that's fine — the only thing
+# alembic needs is ACTIONSPLANE_DATABASE_URL, which lives in the Secret.)
+#
+# Consequence on first install only: api/ingestor/worker pods start a few seconds before the tables
+# exist. They tolerate it — nothing touches the DB at startup (probes hit the DB-free /healthz, the
+# worker's on_startup only configures tracing) — and requests/cron ticks in that window fail and are
+# retried rather than crash-looping the pods.
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: {{ include "actionsplane.fullname" . }}-migrate
   labels: {{- include "actionsplane.labels" . | nindent 4 }}
   annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook": post-install,pre-upgrade
     "helm.sh/hook-weight": "0"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
@@ -23,6 +40,7 @@ spec:
         - name: wait-for-postgres
           image: {{ .Values.postgres.image }}
           command: ["sh", "-c", "until pg_isready -h {{ include "actionsplane.postgresHost" . }} -U actionsplane; do sleep 2; done"]
+          securityContext: {{- include "actionsplane.containerSecurity" . | nindent 12 }}
       {{- end }}
       containers:
         - name: migrate
@@ -30,4 +48,10 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["alembic", "upgrade", "head"]
           envFrom: {{- include "actionsplane.envFrom" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }  # read-only root FS: same writable /tmp as the api
+          securityContext: {{- include "actionsplane.containerSecurity" . | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end }}
