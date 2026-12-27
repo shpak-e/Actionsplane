@@ -14,6 +14,11 @@ updates:
     groups:
       python-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # arq requires redis <6, so a major bump can't resolve and fails the whole uv run. Drop this
+      # once arq allows redis 6+.
+      - dependency-name: redis
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: npm
     directory: "/frontend"
