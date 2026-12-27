@@ -67,17 +67,17 @@ def _eol_comment(node, key: str) -> str | None:
     return None
 
 
-def _pin_steps(steps, resolver: ShaResolver, changes: list[str]) -> None:
-    """Rewrite each step's `uses:` in place (mutates the ruamel sequence).
+def _pin_uses(nodes, resolver: ShaResolver, changes: list[str]) -> None:
+    """Rewrite each node's `uses:` in place. A node is a step, or a job calling a reusable workflow.
 
     Immutability is handled upstream: the campaign's resolver returns None for a tag backed by an
     immutable release (it's deliberately excluded from the resolved SHA map), so such a tag falls
     through the ``not sha`` guard below and is left as-is — never rewritten to a raw SHA (W1).
     """
-    for step in steps:
-        if not hasattr(step, "get") or "uses" not in step:
+    for node in nodes:
+        if not hasattr(node, "get") or not isinstance(node.get("uses"), str):
             continue
-        ref = step["uses"]
+        ref = node["uses"]
         u = classify(ref)
         if u.pin_state not in (PinState.TAG_PINNED, PinState.BRANCH_PINNED):
             continue  # already a SHA, or local/docker — leave it
@@ -87,11 +87,11 @@ def _pin_steps(steps, resolver: ShaResolver, changes: list[str]) -> None:
         if not sha:
             continue
         sub = f"/{u.subpath}" if u.subpath else ""
-        step["uses"] = f"{u.owner}/{u.repo}{sub}@{sha}"
+        node["uses"] = f"{u.owner}/{u.repo}{sub}@{sha}"
         # annotate with the human-readable tag, preserving any existing trailing comment
-        existing = _eol_comment(step, "uses")
+        existing = _eol_comment(node, "uses")
         annotation = f"{existing} {u.ref}".strip() if existing else u.ref
-        step.yaml_add_eol_comment(annotation, "uses")
+        node.yaml_add_eol_comment(annotation, "uses")
         changes.append(f"{ref} → {u.owner}/{u.repo}{sub}@{sha[:12]}…  # {u.ref}")
 
 
@@ -104,8 +104,10 @@ def pin_workflow_to_sha(
     changes: list[str] = []
     if data and "jobs" in data:
         for job in data["jobs"].values():
-            if hasattr(job, "get") and "steps" in job:
-                _pin_steps(job["steps"], resolver or (lambda *_: None), changes)
+            if hasattr(job, "get"):
+                # The job itself too: the audit flags unpinned reusable-workflow calls
+                # (``jobs.<id>.uses``), so a pin campaign has to be able to close them.
+                _pin_uses([job, *(job.get("steps") or [])], resolver or (lambda *_: None), changes)
     out = io.StringIO()
     yaml.dump(data, out)
     return EditResult(new_text=out.getvalue(), changes=changes)
