@@ -111,13 +111,13 @@ async def test_transient_fetch_failure_neither_resolves_nor_alerts(session, monk
 
     sent: list[str] = []
 
-    async def _dispatch_once(session, key, event_type, **kw):
-        sent.append(key)
-        return 1
+    async def _dispatch_many(session, alerts):
+        sent.extend(a.key for a in alerts)
+        return len(alerts)
 
     monkeypatch.setattr(audit_service, "resolve_immutable_refs", _empty)
     monkeypatch.setattr(audit_service, "resolve_sha_versions", _empty)
-    monkeypatch.setattr(audit_service, "dispatch_once", _dispatch_once)
+    monkeypatch.setattr(audit_service, "dispatch_many", _dispatch_many)
 
     repo = await session.get(Repo, 10)
     await audit_service.audit_repo(session, _FlakyGH(), repo)

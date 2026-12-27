@@ -928,3 +928,4 @@ th.cost-tip-col, td.cost-tip-col { width: 34px; padding-right: 0; }
 .verified-bar span.done { background: var(--ok); }
 .verified-repos { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 18px; margin-top: 12px; }
 .verified-repo { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 2px 0; border-bottom: 1px solid var(--border); }
+.table-more { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 14px; font-size: 12.5px; }

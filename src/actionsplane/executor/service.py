@@ -48,7 +48,10 @@ class FileEdit:
 
 
 async def _resolve_pin_refs(
-    gh: GitHubClient, text: str, path: str
+    gh: GitHubClient,
+    text: str,
+    path: str,
+    known: dict[tuple[str, str, str], str] | None = None,
 ) -> dict[tuple[str, str, str], str]:
     """Resolve every mutable action ref in a workflow to a commit SHA (against the action repo).
 
@@ -56,6 +59,9 @@ async def _resolve_pin_refs(
     ``jobs.*.steps[].uses`` only — not a line scan, so a ``uses:`` substring buried in a ``run:``
     heredoc in an untrusted repo can't steer a ``get_commit_sha`` at an attacker-chosen action.
     If the file doesn't parse we skip resolution (the caller's pin pass is then a no-op for it).
+
+    Refs already in ``known`` are not looked up again: besides the wasted calls, a tag that moves
+    mid-campaign would otherwise pin different files to different commits (P2 #36).
     """
     resolved: dict[tuple[str, str, str], str] = {}
     try:
@@ -63,7 +69,12 @@ async def _resolve_pin_refs(
     except Exception:
         log.warning("skipping pin resolution for unparseable workflow %s", path)
         return resolved
-    uses = set(wf.all_uses())
+    known = known or {}
+    uses = {
+        ref
+        for ref in wf.all_uses()
+        if (u := classify(ref)) and (u.owner, u.repo, u.ref) not in known
+    }
     # A tag backed by an immutable release is already tamper-proof and stays updatable — leave it
     # rather than rewrite it to a raw SHA (W1). Excluding it from the resolved map means the pin
     # operation's resolver returns None for it, so neither dry-run nor apply touches it (keeping the
@@ -74,7 +85,9 @@ async def _resolve_pin_refs(
         if u.pin_state in (PinState.TAG_PINNED, PinState.BRANCH_PINNED) and u.owner and u.repo:
             if u.ref and ref_key(u.owner, u.repo, u.ref) in immutable:
                 continue  # proven immutable — don't resolve a SHA, so it won't be rewritten
-            resolved[(u.owner, u.repo, u.ref)] = await gh.get_commit_sha(u.owner, u.repo, u.ref)
+            key = (u.owner, u.repo, u.ref)
+            if key not in resolved:  # same ref via different subpaths resolves once
+                resolved[key] = await gh.get_commit_sha(*key)
     return resolved
 
 
@@ -85,6 +98,7 @@ async def dry_run_repo(
     *,
     operation: str = "pin-shas",
     resolved: dict[tuple[str, str, str], str] | None = None,
+    known: dict[tuple[str, str, str], str] | None = None,
     params: dict | None = None,
 ) -> tuple[list[FileEdit], dict[tuple[str, str, str], str]]:
     """Compute edits for ``operation`` across every workflow in a repo. No writes.
@@ -95,11 +109,12 @@ async def dry_run_repo(
     (``resolved=None``) tags are resolved against the action repos' HEAD and the resolved map is
     returned. On **apply**, pass the previously-resolved map back in so the SHAs that land are
     exactly the ones the reviewer saw — a tag retargeted between preview and apply cannot change it.
+    ``known`` seeds a dry-run with SHAs already resolved for earlier repos in the same campaign.
     """
     if operation not in _DRY_RUN_SUPPORTED:
         raise NotImplementedError(f"dry-run for operation {operation!r} is not implemented")
     edit_fn = OPERATIONS[operation]
-    accumulated: dict[tuple[str, str, str], str] = dict(resolved or {})
+    accumulated: dict[tuple[str, str, str], str] = dict(resolved or known or {})
     edits: list[FileEdit] = []
     # Path-scoped ops (e.g. sync-template, which replaces one bound file with its canonical
     # template) pass params["path"]; only that file is touched. Fleet ops leave it unset.
@@ -110,7 +125,7 @@ async def dry_run_repo(
         f = await gh.get_file(owner, repo, path)
         # Only pin-shas needs tag→SHA resolution; the parameterised ops rewrite purely from params.
         if operation == _PIN_OP and resolved is None:
-            accumulated.update(await _resolve_pin_refs(gh, f["text"], path))
+            accumulated.update(await _resolve_pin_refs(gh, f["text"], path, accumulated))
         result = edit_fn(
             f["text"],
             lambda o, r, ref, _m=accumulated: _m.get((o, r, ref)),

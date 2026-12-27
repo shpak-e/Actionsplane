@@ -3,7 +3,7 @@
 Channels + their event subscriptions are stored in the DB (``notification_channels``); this module
 formats an event and delivers it to every enabled channel subscribed to that event type. Delivery
 is **fail-safe** on the hot paths — a broken channel logs and is skipped, never breaking an audit,
-campaign apply, or webhook ingest. ``dispatch_once`` de-dupes via the ``notification_sent`` ledger
+campaign apply, or webhook ingest. ``dispatch_many`` de-dupes via the ``notification_sent`` ledger
 so a finding re-seen every sweep (or a still-urgent deprecation) alerts exactly once. ``send_test``
 is the one path that surfaces errors (so the UI can show a failed test).
 """
@@ -16,6 +16,8 @@ import logging
 import re
 import smtplib
 import socket
+from collections.abc import Sequence
+from dataclasses import dataclass
 from email.message import EmailMessage
 from email.policy import default as default_email_policy
 from urllib.parse import urlsplit, urlunsplit
@@ -25,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from actionsplane.config import get_settings
 from actionsplane.db.models import NotificationChannel
-from actionsplane.db.repository import list_notification_channels, mark_notified
+from actionsplane.db.repository import clear_notified, list_notification_channels, mark_notified
 
 log = logging.getLogger(__name__)
 
@@ -67,19 +69,26 @@ def validate_destination(kind: str, config: dict) -> None:
         raise ValueError("destination address is non-public (blocked)")
 
 
+# IPv6 ranges that carry an IPv4 destination in their low 32 bits (NAT64). ``is_global`` judges only
+# the wrapper, so on a NAT64 network ``64:ff9b::a9fe:a9fe`` would pass and reach 169.254.169.254.
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
 def _is_public(ip_str: str) -> bool:
+    """True only for globally routable unicast addresses. An allowlist (``is_global``) rather than a
+    list of bad ranges, which missed 100.64.0.0/10 — carrier-grade NAT, and where Alibaba Cloud
+    serves instance metadata (review 2026-11, P2 #37)."""
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    return not (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-    )
+    if isinstance(ip, ipaddress.IPv6Address):
+        embedded = ip.ipv4_mapped or ip.sixtofour
+        if embedded is None and ip in _NAT64:
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if embedded is not None:
+            return _is_public(str(embedded))
+    return ip.is_global and not ip.is_multicast
 
 
 async def _resolve_public_ip(host: str) -> str:
@@ -174,8 +183,16 @@ EVENT_TYPES: dict[str, dict[str, str]] = {
 KINDS = ("slack", "webhook", "email")
 
 
+def _slack_escape(text: str) -> str:
+    """Escape Slack's three control characters. Titles and bodies carry workflow and branch names
+    that a fork-PR author controls; unescaped, ``<!channel>`` pings everyone and ``<url|text>``
+    disguises a link (review 2026-11, P2 #38)."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 async def _send_slack(url: str, title: str, body: str, http: httpx.AsyncClient) -> None:
-    await _pinned_post(http, url, json={"text": f"*{title}*\n{body}"})
+    text = f"*{_slack_escape(title)}*\n{_slack_escape(body)}"
+    await _pinned_post(http, url, json={"text": text})
 
 
 async def _send_webhook(
@@ -237,6 +254,100 @@ async def _deliver(
 _FANOUT_LIMIT = 8
 
 
+# Retry policy for one message to one channel. Only outcomes where the destination clearly did not
+# accept it are retried, so a retry can't double-post.
+_MAX_ATTEMPTS = 3
+_MAX_RETRY_WAIT = 30.0  # cap on a server-supplied Retry-After
+# A batch stops trying a channel after this many messages in a row fail: a dead endpoint costs a
+# full timeout each time, which over hundreds of findings would outlast the worker's job timeout.
+_CHANNEL_FAILURE_LIMIT = 3
+
+
+@dataclass(frozen=True, slots=True)
+class Alert:
+    """One fleet event. ``key`` is its idempotency key in the ``notification_sent`` ledger."""
+
+    key: str
+    event_type: str
+    title: str
+    body: str
+    link: str | None = None
+
+
+def _retry_delay(exc: Exception, attempt: int) -> float | None:
+    """Seconds to wait before retrying after ``exc``, or None if it should not be retried."""
+    if isinstance(exc, httpx.ConnectError):
+        return float(attempt)
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (429, 503):
+        try:
+            wait = float(exc.response.headers.get("retry-after", attempt))
+        except ValueError:  # the HTTP-date form
+            wait = float(attempt)
+        return min(max(wait, 0.0), _MAX_RETRY_WAIT)
+    return None
+
+
+async def _deliver_with_retry(
+    channel: NotificationChannel, alert: Alert, http: httpx.AsyncClient
+) -> None:
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        try:
+            await _deliver(channel, alert.event_type, alert.title, alert.body, alert.link, http)
+            return
+        except Exception as exc:
+            delay = _retry_delay(exc, attempt)
+            if delay is None or attempt == _MAX_ATTEMPTS:
+                raise
+            await asyncio.sleep(delay)
+
+
+async def _fan_out(
+    channels: Sequence[NotificationChannel], alerts: Sequence[Alert]
+) -> tuple[int, set[str]]:
+    """Deliver every alert to every channel subscribed to its type.
+
+    Channels run concurrently (bounded); one channel's messages go in order, since chat webhooks
+    rate-limit per destination. Returns ``(messages delivered, keys that reached nobody)`` — an
+    alert no channel subscribes to is not counted as unreached.
+    """
+    sem = asyncio.Semaphore(_FANOUT_LIMIT)
+    wanted: set[str] = set()
+    reached: set[str] = set()
+
+    async def drain(channel: NotificationChannel, http: httpx.AsyncClient) -> int:
+        mine = [a for a in alerts if a.event_type in (channel.events or [])]
+        wanted.update(a.key for a in mine)
+        delivered = failures = 0
+        async with sem:
+            for i, alert in enumerate(mine):
+                try:
+                    await _deliver_with_retry(channel, alert, http)
+                except Exception as exc:  # one bad channel must never break the caller
+                    failures += 1
+                    log.warning(
+                        "notification to channel %s (%s) failed: %s",
+                        channel.id,
+                        channel.kind,
+                        safe_error(exc),
+                    )
+                    if failures >= _CHANNEL_FAILURE_LIMIT and i + 1 < len(mine):
+                        log.warning(
+                            "channel %s keeps failing; skipping its other %d alert(s)",
+                            channel.id,
+                            len(mine) - i - 1,
+                        )
+                        break
+                else:
+                    failures = 0
+                    delivered += 1
+                    reached.add(alert.key)
+        return delivered
+
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as http:
+        counts = await asyncio.gather(*(drain(c, http) for c in channels))
+    return sum(counts), wanted - reached
+
+
 async def dispatch(
     session: AsyncSession, event_type: str, *, title: str, body: str, link: str | None = None
 ) -> int:
@@ -245,43 +356,34 @@ async def dispatch(
     Fail-safe: a broken channel is logged and skipped — one bad destination must never break an
     audit, a campaign apply, or a webhook ingest. Returns the number of channels delivered to.
     """
-    settings = get_settings()
-    if not settings.notifications_enabled:
+    if not get_settings().notifications_enabled:
         return 0
-    channels = [
-        c
-        for c in await list_notification_channels(session, enabled_only=True)
-        if event_type in (c.events or [])
-    ]
+    channels = await list_notification_channels(session, enabled_only=True)
+    delivered, _ = await _fan_out(channels, [Alert("", event_type, title, body, link)])
+    return delivered
+
+
+async def dispatch_many(session: AsyncSession, alerts: Sequence[Alert]) -> int:
+    """Send each alert at most once per episode. Returns the number of messages delivered.
+
+    Claims every key and reads the channels in one transaction, then commits *before* any delivery:
+    a crash mid-send can't double-fire, and no DB connection is held across network I/O. An alert
+    that reached none of its channels has its claim released, so the next sweep that still sees the
+    condition tries again instead of the outage silencing it for good (review 2026-11, P2 #33).
+    """
+    if not alerts:
+        return 0
+    claimed = [a for a in alerts if await mark_notified(session, a.key)]
+    channels: list[NotificationChannel] = []
+    if claimed and get_settings().notifications_enabled:
+        channels = await list_notification_channels(session, enabled_only=True)
+    await session.commit()
     if not channels:
         return 0
-
-    sem = asyncio.Semaphore(_FANOUT_LIMIT)
-
-    async def deliver_one(channel: NotificationChannel, http: httpx.AsyncClient) -> bool:
-        async with sem:
-            try:
-                await _deliver(channel, event_type, title, body, link, http)
-                return True
-            except Exception as exc:  # one bad channel must never break the caller
-                log.warning(
-                    "notification to channel %s (%s) failed: %s",
-                    channel.id,
-                    channel.kind,
-                    safe_error(exc),
-                )
-                return False
-
-    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as http:
-        results = await asyncio.gather(
-            *(deliver_one(c, http) for c in channels), return_exceptions=True
-        )
-    delivered = 0
-    for r in results:
-        if isinstance(r, BaseException) and not isinstance(r, Exception):
-            raise r  # CancelledError etc. — never swallow
-        if r is True:
-            delivered += 1
+    delivered, unreached = await _fan_out(channels, claimed)
+    if unreached:
+        await clear_notified(session, unreached)
+        await session.commit()
     return delivered
 
 
@@ -294,12 +396,8 @@ async def dispatch_once(
     body: str,
     link: str | None = None,
 ) -> int:
-    """Like :func:`dispatch`, but only the first call for a given ``event_key`` sends (idempotency
-    ledger). Commits the claim so a crash mid-send doesn't double-fire on retry."""
-    if not await mark_notified(session, event_key):
-        return 0
-    await session.commit()
-    return await dispatch(session, event_type, title=title, body=body, link=link)
+    """:func:`dispatch_many` for a single event."""
+    return await dispatch_many(session, [Alert(event_key, event_type, title, body, link)])
 
 
 async def send_test(channel: NotificationChannel) -> None:

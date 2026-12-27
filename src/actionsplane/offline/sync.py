@@ -120,6 +120,9 @@ async def sync_offline(session: AsyncSession) -> dict[str, object]:
                 runs_total += runs
                 findings_total += findings
             except Exception as exc:  # one bad repo must not sink the whole sweep
+                # The session is shared across repos: without a rollback a DB error leaves it in a
+                # failed transaction and every later repo errors too (P2 #32).
+                await session.rollback()
                 errors.append(f"{owner}/{name}: {str(exc)[:200]}")
                 log.warning("offline sync failed for %s/%s: %s", owner, name, exc)
 

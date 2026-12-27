@@ -1,10 +1,12 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import { useRepos } from "../hooks/useRepos";
 import { EmptyState, ErrorBanner, IconShield, ScoreRing, SeverityPill, TableSkeleton } from "./ui";
 import { FindingFix } from "./FindingFix";
 import type { Finding } from "../types";
+
+const PAGE_SIZE = 100;
 
 const SEVERITIES: [string, string][] = [
   ["", "All severities"],
@@ -33,11 +35,27 @@ export function SecurityTab({
   const [severity, setSeverity] = useState("");
   const { byId } = useRepos();
   const { data: scorecard } = useQuery({ queryKey: ["scorecard"], queryFn: api.scorecard });
-  const { data: findingsPage, isLoading, isError, error } = useQuery({
+  const findingsQuery = useInfiniteQuery({
     queryKey: ["findings", repoId, severity],
-    queryFn: () => api.findings({ repo_id: repoId ?? undefined, severity: severity || undefined }),
+    queryFn: ({ pageParam }) =>
+      api.findings({
+        repo_id: repoId ?? undefined,
+        severity: severity || undefined,
+        limit: PAGE_SIZE,
+        offset: pageParam,
+      }),
+    initialPageParam: 0,
+    getNextPageParam: (last, pages) => {
+      const next = pages.length * PAGE_SIZE;
+      return next < last.total ? next : undefined;
+    },
   });
-  const findings = findingsPage?.items ?? [];
+  const { data: findingPages, isLoading, isError, error } = findingsQuery;
+  // An audit between two page loads shifts the offsets, so a row can appear on both pages.
+  const findings = [
+    ...new Map(findingPages?.pages.flatMap((p) => p.items).map((f) => [f.id, f])).values(),
+  ];
+  const matching = findingPages?.pages.at(-1)?.total ?? 0;
   // Hide the Reference column entirely when no finding carries one (it was all "—").
   const showRef = findings.some((f) => f.ref);
   // Repo column is only useful in the org-wide view (a single repo makes it redundant).
@@ -130,7 +148,7 @@ export function SecurityTab({
         </div>
       )}
 
-      {isError ? (
+      {isError && findings.length === 0 ? (
         <ErrorBanner error={error} />
       ) : isLoading ? (
         <TableSkeleton />
@@ -189,6 +207,21 @@ export function SecurityTab({
               })}
             </tbody>
           </table>
+          <div className="table-more">
+            <span className="muted">
+              Showing {findings.length} of {matching} findings
+            </span>
+            {findingsQuery.hasNextPage && (
+              <button
+                className="btn"
+                onClick={() => findingsQuery.fetchNextPage()}
+                disabled={findingsQuery.isFetchingNextPage}
+              >
+                {findingsQuery.isFetchingNextPage ? "Loading…" : "Load more"}
+              </button>
+            )}
+            {isError && <ErrorBanner error={error} />}
+          </div>
         </div>
       )}
     </section>

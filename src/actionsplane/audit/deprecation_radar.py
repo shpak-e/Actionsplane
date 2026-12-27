@@ -15,7 +15,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from actionsplane.audit.deprecation_feed import FEED, DeprecationEntry, match_facts
-from actionsplane.db.models import Repo, WorkflowRelation
+from actionsplane.db.models import Repo
+from actionsplane.db.repository import list_workflow_relations
 
 _URGENT_DAYS = 90
 
@@ -75,7 +76,7 @@ async def scan_fleet(
     samples: dict[str, list[dict]] = {}
 
     scanned = 0
-    for rel in await session.scalars(select(WorkflowRelation)):
+    for rel in await list_workflow_relations(session):
         scanned += 1
         desc = rel.descriptor or {}
         for hit in match_facts(

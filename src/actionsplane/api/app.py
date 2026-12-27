@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
@@ -109,7 +108,7 @@ from actionsplane.db.repository import (
     create_campaign,
     create_notification_channel,
     delete_api_token,
-    fleet_cost_records,
+    fleet_cost_rollup,
     get_api_token,
     get_campaign,
     get_notification_channel,
@@ -156,7 +155,6 @@ from actionsplane.governance.posture import (
 )
 from actionsplane.governance.service import require_check_fleet
 from actionsplane.metrics import summarize_runs
-from actionsplane.metrics.compute import percentile
 from actionsplane.metrics.cost_advice import cost_suggestions
 from actionsplane.notifications import EVENT_TYPES
 from actionsplane.notifications import send_test as send_test_notification
@@ -452,6 +450,7 @@ async def get_workflow_metrics(
 # result per (days, limit) window per TTL; shares the pipelines TTL knob. The lock collapses a
 # thundering herd on expiry to a single rebuild.
 _fleet_cost_cache: dict[tuple[int, int], tuple[float, object]] = {}
+_FLEET_COST_CACHE_MAX = 32  # keys come from the query string: a caller must not grow it forever
 _fleet_cost_lock = asyncio.Lock()
 
 
@@ -477,13 +476,16 @@ async def fleet_cost_metrics(
                 return value  # type: ignore[return-value]
         result = await _build_fleet_cost(session, days, limit)
         if ttl > 0:
+            _fleet_cost_cache.pop(key, None)  # re-insert at the end: eviction is oldest-first
             _fleet_cost_cache[key] = (time.monotonic(), result)
+            while len(_fleet_cost_cache) > _FLEET_COST_CACHE_MAX:
+                _fleet_cost_cache.pop(next(iter(_fleet_cost_cache)))
         return result
 
 
 async def _build_fleet_cost(session: AsyncSession, days: int, limit: int) -> FleetCostOut:
     since = datetime.now(UTC) - timedelta(days=days)
-    records = await fleet_cost_records(session, since=since)
+    rollup = await fleet_cost_rollup(session, since=since)
     workflows = {w.id: w for w in await list_all_workflows(session)}
     repos = {r.id: f"{r.owner}/{r.name}" for r in await list_repos(session, watched_only=False)}
 
@@ -492,40 +494,11 @@ async def _build_fleet_cost(session: AsyncSession, days: int, limit: int) -> Fle
     # (a capped findings page would wrongly treat overflow workflows as already-concurrent).
     no_concurrency = await workflow_ids_with_open_finding(session, "missing_concurrency")
 
-    by_wf: dict[int, list[dict]] = defaultdict(list)
-    for rec in records:
-        by_wf[rec["workflow_id"]].append(rec)
-
-    # First pass: compute the rollups (need the fleet total before advice on fleet-share).
-    fleet_total = 0.0
-    stats: list[dict] = []
-    for wid, recs in by_wf.items():
-        durs = [x["duration_s"] for x in recs if x["duration_s"] is not None]
-        queues = [x["queue_s"] for x in recs if x["queue_s"] is not None]
-        total_s = sum(durs)
-        fleet_total += total_s
-        wf = workflows.get(wid)
-        stats.append(
-            {
-                "wid": wid,
-                "wf": wf,
-                "name": (wf.name or wf.path.rsplit("/", 1)[-1]) if wf else str(wid),
-                "runs": len(recs),
-                "failures": sum(1 for x in recs if x["conclusion"] == "failure"),
-                "total_s": total_s,
-                "durs": durs,
-                "queues": queues,
-                "p95_duration_s": percentile(durs, 95),
-                "p95_queue_s": percentile(queues, 95),
-                "last_run_at": max(
-                    (x["created_at"] for x in recs if x["created_at"]), default=None
-                ),
-            }
-        )
-
+    fleet_total = sum(s["total_s"] for s in rollup)  # advice needs each workflow's fleet share
     fleet_minutes = fleet_total / 60
     rows: list[FleetCostRow] = []
-    for s in stats:
+    for s in rollup:
+        wf = workflows.get(s["workflow_id"])
         total_minutes = round(s["total_s"] / 60, 1)
         advice = cost_suggestions(
             runs=s["runs"],
@@ -534,18 +507,19 @@ async def _build_fleet_cost(session: AsyncSession, days: int, limit: int) -> Fle
             p95_duration_s=s["p95_duration_s"],
             p95_queue_s=s["p95_queue_s"],
             fleet_minutes=fleet_minutes,
-            has_concurrency=s["wid"] not in no_concurrency,
+            has_concurrency=s["workflow_id"] not in no_concurrency,
         )
-        wf = s["wf"]
         rows.append(
             FleetCostRow(
-                workflow_id=s["wid"],
+                workflow_id=s["workflow_id"],
                 repo=repos.get(wf.repo_id) if wf else None,
-                name=s["name"],
+                name=((wf.name or wf.path.rsplit("/", 1)[-1]) if wf else str(s["workflow_id"])),
                 runs=s["runs"],
                 failures=s["failures"],
                 total_minutes=total_minutes,
-                avg_duration_s=round(s["total_s"] / len(s["durs"]), 1) if s["durs"] else None,
+                avg_duration_s=round(s["total_s"] / s["timed_runs"], 1)
+                if s["timed_runs"]
+                else None,
                 p95_duration_s=s["p95_duration_s"],
                 p95_queue_s=s["p95_queue_s"],
                 last_run_at=s["last_run_at"],

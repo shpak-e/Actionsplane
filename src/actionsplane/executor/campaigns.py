@@ -65,7 +65,12 @@ async def run_dry_run(session, campaign: Campaign) -> Campaign:
                     repo.installation_id, http=http, jwt=jwt, token_cache=cache
                 )
                 edits, resolved = await dry_run_repo(
-                    gh, repo.owner, repo.name, operation=campaign.operation, params=campaign.params
+                    gh,
+                    repo.owner,
+                    repo.name,
+                    operation=campaign.operation,
+                    known=resolved_all,
+                    params=campaign.params,
                 )
                 resolved_all.update(resolved)
                 target.diff_preview = "\n".join(e.diff for e in edits) or None

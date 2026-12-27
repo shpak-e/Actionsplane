@@ -59,3 +59,20 @@ def test_idempotent_second_run_is_noop():
 def test_operation_registry():
     assert "pin-shas" in OPERATIONS
     assert OPERATIONS["pin-shas"] is pin_workflow_to_sha
+
+
+def test_pins_job_level_reusable_workflow_calls():
+    """The audit flags these as unpinned, so the campaign has to be able to fix them."""
+    text = (
+        "on: push\njobs:\n  deploy:\n    needs: build\n"
+        "    uses: acme/infra/.github/workflows/deploy.yml@main\n    secrets: inherit\n"
+        "  local:\n    uses: ./.github/workflows/x.yml\n"
+    )
+    sha = "c" * 40
+    result = pin_workflow_to_sha(
+        text, lambda *ref: sha if ref == ("acme", "infra", "main") else None
+    )
+    assert f"uses: acme/infra/.github/workflows/deploy.yml@{sha}  # main\n" in result.new_text
+    assert "uses: ./.github/workflows/x.yml\n" in result.new_text
+    assert len(result.changes) == 1
+    assert not pin_workflow_to_sha(result.new_text, lambda *_: sha).changed
