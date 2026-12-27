@@ -36,6 +36,11 @@ _RESPONSE_HEADERS = frozenset(
 )
 # Cassettes feed contract tests; beyond this a body adds bytes, not information.
 _MAX_BODY_BYTES = 256 * 1024
+# GitHub credentials that appear in *bodies*: minting an installation token returns a live ``ghs_…``
+# in the response, which the header allowlist never sees (review 2026-11, P2 #39).
+_TOKEN_RE = re.compile(r"\b(?:gh[a-z]_[A-Za-z0-9_.-]{10,}|github_pat_[A-Za-z0-9_]{10,})")
+_TOKEN_FIELD_RE = re.compile(r'("token"\s*:\s*")[^"]*(")')
+_REDACTED = "***REDACTED***"
 _SLUG_RE = re.compile(r"[^A-Za-z0-9]+")
 _MARKER = "_actionsplane_recorder_installed"
 # Process-wide sequence so concurrent clients recording into one directory never collide.
@@ -44,7 +49,11 @@ _SEQ = count(1)
 
 def _body_text(raw: bytes) -> tuple[str | None, bool]:
     truncated = len(raw) > _MAX_BODY_BYTES
-    return raw[:_MAX_BODY_BYTES].decode("utf-8", errors="replace") or None, truncated
+    # Redact before truncating, so a token straddling the cut can't leave a usable prefix.
+    text = raw.decode("utf-8", errors="replace")
+    text = _TOKEN_FIELD_RE.sub(rf"\g<1>{_REDACTED}\g<2>", text)
+    text = _TOKEN_RE.sub(_REDACTED, text)
+    return text[:_MAX_BODY_BYTES] or None, truncated
 
 
 def install_recorder(client: httpx.AsyncClient, record_dir: str) -> None:

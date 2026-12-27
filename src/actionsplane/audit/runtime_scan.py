@@ -29,7 +29,8 @@ from actionsplane.audit.runtime_feed import (
     parse_action_metadata,
 )
 from actionsplane.config import get_settings
-from actionsplane.db.models import Repo, WorkflowRelation
+from actionsplane.db.models import Repo
+from actionsplane.db.repository import list_workflow_relations
 from actionsplane.github.client import GitHubClient
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
 from actionsplane.sync.concurrency import bounded_gather
@@ -129,7 +130,7 @@ async def scan_fleet_runtimes(
     parts_of: dict[str, tuple[str, str, str | None, str]] = {}
     workflows_scanned = 0
     installation_id: int | None = None
-    for rel in await session.scalars(select(WorkflowRelation)):
+    for rel in await list_workflow_relations(session):
         workflows_scanned += 1
         desc = rel.descriptor or {}
         for raw in desc.get("uses", []):

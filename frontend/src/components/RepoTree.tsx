@@ -39,9 +39,12 @@ function RepoNode({
 }) {
   const [open, setOpen] = useState(false);
 
-  const { data: workflows = [] } = useQuery({
+  // Fetched on expand, not on mount: the tree renders every repo, so mounting it used to fire one
+  // request per repo in the fleet.
+  const { data: workflows = [], isLoading: workflowsLoading } = useQuery({
     queryKey: ["workflows", repo.id],
     queryFn: () => api.workflows(repo.id),
+    enabled: open,
     staleTime: 5 * 60_000,
   });
 
@@ -84,7 +87,7 @@ function RepoNode({
       {open && (
         <ul className="wf-list">
           {workflows.length === 0 ? (
-            <li className="wf-empty">no workflows indexed</li>
+            <li className="wf-empty">{workflowsLoading ? "loading…" : "no workflows indexed"}</li>
           ) : (
             workflows.map((w) => {
               const latest = latestByWorkflow.get(w.id);

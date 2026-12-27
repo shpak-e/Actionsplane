@@ -342,9 +342,13 @@ class GitHubClient:
                     if item.get("type") == "file" and item["name"].endswith((".yml", ".yaml"))
                 )
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
-                return []  # repo has no workflows dir
-            raise
+            if exc.response.status_code != 404:
+                raise
+            # 404 means either "no workflows dir" or "the App can no longer see this repo". Only the
+            # first is an empty fleet member; reading the second as one would resolve every finding
+            # of a repo we lost access to. The repo lookup 404s (and raises) in that case.
+            await self.get_repo_meta(owner, repo)
+            return []
         return out
 
     async def get_file_text(
@@ -417,17 +421,9 @@ class GitHubClient:
         immutable" so a transient failure never downgrades the audit into a false all-clear.
         """
         try:
-            resp = await self._client.get(
-                f"{self._repo(owner, repo)}/releases/tags/{quote(tag)}",
-                headers=self._headers,
-            )
-        except httpx.HTTPError:
+            data = await self._get_json(f"{self._repo(owner, repo)}/releases/tags/{quote(tag)}")
+        except httpx.HTTPError:  # incl. HTTPStatusError: 404 = no such release
             return False
-        if resp.status_code == 404:
-            return False
-        if resp.status_code != 200:
-            return False
-        data = resp.json()
         return isinstance(data, dict) and data.get("immutable") is True
 
     async def get_ref_sha(self, owner: str, repo: str, branch: str) -> str:

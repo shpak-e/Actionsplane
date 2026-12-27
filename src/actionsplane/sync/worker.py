@@ -54,7 +54,7 @@ from actionsplane.github.client import GitHubClient
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
 from actionsplane.ingestor import events
 from actionsplane.models.enums import DriftSeverity
-from actionsplane.notifications import dispatch_once
+from actionsplane.notifications import Alert, dispatch_many
 from actionsplane.observability import continue_trace, setup_tracing
 from actionsplane.sync.concurrency import bounded_gather
 
@@ -196,6 +196,7 @@ _JOB_PARENT_RETRY_STEP = 5  # seconds, multiplied by the try number
 async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
     sessionmaker = get_sessionmaker()
     live: list[tuple[str, dict[str, Any]]] = []  # published only after the commit
+    alerts: list[Alert] = []  # likewise
     async with sessionmaker() as session:
         if event == "workflow_run":
             repo = events.normalize_repo(payload)
@@ -212,15 +213,18 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
             wr = payload["workflow_run"]
             if wr.get("status") == "completed" and wr.get("conclusion") == "failure":
                 slug = (payload.get("repository") or {}).get("full_name", "?")
-                await dispatch_once(
-                    session,
-                    f"run:{wr['id']}",
-                    "run.failed",
-                    title=f"Workflow run failed — {slug}",
-                    body=f"“{wr.get('name', 'workflow')}” run #{wr.get('run_number')} on "
-                    f"{wr.get('head_branch')} concluded as failure.",
-                    link=wr.get("html_url"),
-                )
+                repo_row = await get_repo(session, payload["repository"]["id"])
+                if repo_row is None or repo_row.watched:  # a removed repo must not keep alerting
+                    alerts.append(
+                        Alert(
+                            f"run:{wr['id']}",
+                            "run.failed",
+                            title=f"Workflow run failed — {slug}",
+                            body=f"“{wr.get('name', 'workflow')}” run #{wr.get('run_number')} on "
+                            f"{wr.get('head_branch')} concluded as failure.",
+                            link=wr.get("html_url"),
+                        )
+                    )
         elif event == "workflow_job":
             job = events.normalize_workflow_job(payload)
             if await session.get(WorkflowRun, job["run_id"]) is None:
@@ -247,6 +251,9 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
             await publish(kind, row)
         except Exception:
             log.warning("live-update publish failed for %s %s", kind, row.get("id"), exc_info=True)
+    if alerts:
+        async with sessionmaker() as session:
+            await dispatch_many(session, alerts)
     return event
 
 
@@ -362,7 +369,7 @@ async def audit_repo_task(ctx: dict, repo_id: int) -> int:
     sessionmaker = get_sessionmaker()
     async with sessionmaker() as session, httpx.AsyncClient(timeout=30) as http:
         repo = await get_repo(session, repo_id)
-        if repo is None:
+        if repo is None or not repo.watched:
             return 0
         # End the read transaction (objects stay loaded: expire_on_commit=False) so no pooled
         # connection sits idle-in-transaction across audit_repo's GitHub fetch phase (P1 #20).
@@ -441,16 +448,19 @@ async def drift_sweep(ctx: dict) -> int:
             if settled:
                 await clear_notified(s, settled)
                 await s.commit()
-            for path, _tpl_id, severity in scored:
-                if severity not in _DRIFT_ALERT_SEVERITIES:
-                    continue
-                await dispatch_once(
-                    s,
-                    f"drift:{repo.id}:{path}:{severity}",
-                    "drift.detected",
-                    title=f"Workflow drifted ({severity}) — {slug}",
-                    body=f"{path} no longer matches its canonical template ({severity} drift).",
-                )
+            await dispatch_many(
+                s,
+                [
+                    Alert(
+                        f"drift:{repo.id}:{path}:{severity}",
+                        "drift.detected",
+                        title=f"Workflow drifted ({severity}) — {slug}",
+                        body=f"{path} no longer matches its canonical template ({severity} drift).",
+                    )
+                    for path, _tpl_id, severity in scored
+                    if severity in _DRIFT_ALERT_SEVERITIES
+                ],
+            )
         return len(scored)
 
     async with httpx.AsyncClient(timeout=30) as http:
@@ -499,7 +509,7 @@ async def radar_alert_sweep(ctx: dict) -> int:
         return 0
     if not await _claim_sweep_lease("radar_alert", ttl_seconds=3600):
         return 0
-    sent = 0
+    alerts: list[Alert] = []
     async with get_sessionmaker()() as session:
         report = await scan_fleet(session, as_of=datetime.now(UTC).date())
         for entry in report.entries:
@@ -510,15 +520,17 @@ async def radar_alert_sweep(ctx: dict) -> int:
                 if entry.days_until is not None and entry.days_until < 0
                 else f"due in {entry.days_until} days"
             )
-            sent += await dispatch_once(
-                session,
-                f"radar:{entry.id}:{entry.status}",
-                "radar.deadline",
-                title=f"Deprecation {entry.status}: {entry.target}",
-                body=f"{entry.target} → {entry.replacement} ({when}), affecting "
-                f"{entry.workflows} workflow(s) in {entry.repos} repo(s).",
-                link=entry.reference,
+            alerts.append(
+                Alert(
+                    f"radar:{entry.id}:{entry.status}",
+                    "radar.deadline",
+                    title=f"Deprecation {entry.status}: {entry.target}",
+                    body=f"{entry.target} → {entry.replacement} ({when}), affecting "
+                    f"{entry.workflows} workflow(s) in {entry.repos} repo(s).",
+                    link=entry.reference,
+                )
             )
+        sent = await dispatch_many(session, alerts)
     if sent:
         log.info("radar alert sweep sent %d deprecation alert(s)", sent)
     return sent
@@ -557,18 +569,20 @@ async def advisory_watch_sweep(ctx: dict) -> int:
         report = await advisory_scan_fleet(session, as_of=datetime.now(UTC))
         if not settings.notifications_enabled:
             return 0
-        sent = 0
+        alerts = []
         for e in report.entries:
             patched = f" Patched: {e.first_patched}." if e.first_patched else ""
-            sent += await dispatch_once(
-                session,
-                f"advisory:{e.ghsa_id}:{e.package}",
-                "advisory.match",
-                title=f"Security advisory ({e.severity}): {e.package}",
-                body=f"{e.summary} Affects {e.workflows} workflow(s) in {e.repos} repo(s)."
-                f"{patched}",
-                link=e.url,
+            alerts.append(
+                Alert(
+                    f"advisory:{e.ghsa_id}:{e.package}",
+                    "advisory.match",
+                    title=f"Security advisory ({e.severity}): {e.package}",
+                    body=f"{e.summary} Affects {e.workflows} workflow(s) in {e.repos} repo(s)."
+                    f"{patched}",
+                    link=e.url,
+                )
             )
+        sent = await dispatch_many(session, alerts)
     if sent:
         log.info("advisory watch sweep sent %d advisory alert(s)", sent)
     return sent

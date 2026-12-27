@@ -17,12 +17,13 @@ from actionsplane.audit.sha_versions import resolve_sha_versions
 from actionsplane.db.models import Repo
 from actionsplane.db.repository import (
     clear_notified,
+    prune_workflow_relations,
     resolve_stale_findings,
     upsert_finding,
     upsert_workflow_relation,
 )
 from actionsplane.github.client import GitHubClient
-from actionsplane.notifications import dispatch_once
+from actionsplane.notifications import Alert, dispatch_many
 from actionsplane.observability import span
 from actionsplane.relations import extract_relations
 
@@ -57,7 +58,8 @@ async def _audit_repo(
     # YAML). Their existing findings must stay open: not seeing a finding in a file we never read
     # is no evidence of a fix, and resolving it fired a false "fix landed" alert (P0 #5).
     unevaluated: set[str] = set()
-    for path in await gh.list_workflow_files(repo.owner, repo.name):
+    listed = await gh.list_workflow_files(repo.owner, repo.name)
+    for path in listed:
         try:
             text = await gh.get_file_text(repo.owner, repo.name, path)
         except Exception:  # one bad fetch should not abort the whole repo audit
@@ -81,6 +83,8 @@ async def _audit_repo(
     sha_versions = await resolve_sha_versions(gh, all_uses)
 
     # Phase 2 — DB writes only (connection checked out here, released on commit).
+    # A deleted workflow must drop out of the radar / advisory / policy scans (P2 #30).
+    await prune_workflow_relations(session, repo_id=repo.id, keep_paths=listed)
     seen: set[str] = set()
     written = 0
     high_alerts: list[dict] = []  # critical/high findings to alert on after the commit
@@ -134,27 +138,29 @@ async def _audit_repo(
     # Notify on new critical/high findings (deduped by fingerprint, so once per finding — not
     # every audit). Done after the commit so a delivery hiccup can't roll back the audit.
     slug = f"{repo.owner}/{repo.name}"
-    for row in high_alerts:
-        await dispatch_once(
-            session,
+    alerts = [
+        Alert(
             f"finding:{row['fingerprint']}",
             "finding.high",
             title=f"{str(row['severity']).title()} finding — {slug}",
             body=f"{row['message']} ({row.get('path') or '?'})",
         )
+        for row in high_alerts
+    ]
 
     # The other half of the lifecycle: a finding that stopped being detected. Without this the
     # product only ever tells you things got worse — a merged fix produced silence, so operators
     # had to go re-read the Security tab to learn a campaign worked. Only critical/high, mirroring
     # `finding.high`, so the two events describe the same population opening and closing.
-    for row in resolved:
-        if str(row.get("severity", "")).lower() not in ("critical", "high"):
-            continue
-        await dispatch_once(
-            session,
+    alerts += [
+        Alert(
             f"finding-resolved:{row['fingerprint']}",
             "finding.resolved",
             title=f"Resolved — {slug}",
             body=f"{row['message']} ({row.get('path') or '?'}) is no longer detected.",
         )
+        for row in resolved
+        if str(row.get("severity", "")).lower() in ("critical", "high")
+    ]
+    await dispatch_many(session, alerts)
     return written

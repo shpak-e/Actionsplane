@@ -11,7 +11,8 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from actionsplane.db.models import AuditFinding, Repo, WorkflowRelation
+from actionsplane.db.models import AuditFinding, Repo
+from actionsplane.db.repository import list_workflow_relations
 from actionsplane.models.enums import FindingType
 from actionsplane.policy.simulator import Policy, SimulationReport, WorkflowFacts, simulate
 
@@ -35,7 +36,7 @@ async def gather_fleet_facts(session: AsyncSession) -> list[WorkflowFacts]:
         signals.setdefault((repo_id, path), set()).add(ftype)
 
     facts: list[WorkflowFacts] = []
-    for rel in await session.scalars(select(WorkflowRelation)):
+    for rel in await list_workflow_relations(session):
         desc = rel.descriptor or {}
         sig = signals.get((rel.repo_id, rel.path), set())
         facts.append(

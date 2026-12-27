@@ -23,7 +23,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from actionsplane.audit.advisory_feed import AdvisoryRecord, match_advisories, parse_advisories
-from actionsplane.db.models import Advisory, Repo, WorkflowRelation
+from actionsplane.db.models import Advisory, Repo
+from actionsplane.db.repository import list_workflow_relations
 
 log = logging.getLogger(__name__)
 
@@ -164,7 +165,7 @@ async def scan_fleet(
     by_key: dict[str, AdvisoryRecord] = {}
 
     scanned = 0
-    for rel in await session.scalars(select(WorkflowRelation)):
+    for rel in await list_workflow_relations(session):
         scanned += 1
         desc = rel.descriptor or {}
         for hit in match_advisories(desc.get("uses", []), advisories):

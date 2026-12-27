@@ -52,12 +52,23 @@ from actionsplane.db.models import (
     WorkflowTemplate,
     WriteAuditLog,
 )
+from actionsplane.metrics.compute import percentile
 from actionsplane.models.enums import FindingType
 
 # Postgres caps a statement at 65,535 bind parameters; an ``IN (...)`` over a whole fleet's worth
 # of ids can approach that. Chunk id lists well under the ceiling and union the results in Python
 # (review 4, NEW-4). 900 leaves ample headroom for the query's other params on either dialect.
 _IN_CHUNK = 900
+# Rows per multi-row INSERT. asyncpg caps a statement at 32,767 bind parameters, so an unchunked
+# insert of N rows x 5 columns failed outright at ~6.5k rows (review 2026-11, P2 #31).
+_INSERT_CHUNK = 500
+
+
+def in_watched_repo(repo_id_col):
+    """Predicate: the row's repo is not un-watched. Removing a repo only flips ``watched`` (rows are
+    kept), so every fleet-wide read has to exclude them or a removed repo keeps showing up in
+    radar, advisories, posture and campaign targets (review 2026-11, P2 #30)."""
+    return repo_id_col.not_in(select(Repo.id).where(Repo.watched.is_(False)))
 
 
 def _in_chunks(ids: Sequence[int], size: int = _IN_CHUNK) -> Iterator[list[int]]:
@@ -258,6 +269,67 @@ async def fleet_cost_records(
     return out
 
 
+def _fleet_cost_stmt(since: datetime):
+    """Postgres per-workflow cost rollup. ``percentile_cont`` interpolates linearly, the same
+    definition as ``metrics.percentile``."""
+    duration = func.extract("epoch", WorkflowRun.completed_at - WorkflowRun.started_at)
+    queue = func.extract("epoch", WorkflowRun.started_at - WorkflowRun.created_at)
+    return (
+        select(
+            WorkflowRun.workflow_id,
+            func.count().label("runs"),
+            func.count().filter(WorkflowRun.conclusion == "failure").label("failures"),
+            func.coalesce(func.sum(duration), 0).label("total_s"),
+            func.count(duration).label("timed_runs"),
+            func.percentile_cont(0.95).within_group(duration).label("p95_duration_s"),
+            func.percentile_cont(0.95).within_group(queue).label("p95_queue_s"),
+            func.max(WorkflowRun.created_at).label("last_run_at"),
+        )
+        .where(WorkflowRun.workflow_id.is_not(None), WorkflowRun.created_at >= since)
+        .group_by(WorkflowRun.workflow_id)
+    )
+
+
+async def fleet_cost_rollup(session: AsyncSession, *, since: datetime) -> list[dict[str, Any]]:
+    """One row of cost/time stats per workflow since ``since``.
+
+    Aggregated in Postgres, so a 365-day window returns O(workflows) rows instead of loading every
+    run into Python (review 2026-11, P2 #34). sqlite (tests) has no ``percentile_cont`` and folds
+    the per-run records in Python to the same shape.
+    """
+    if session.bind.dialect.name == "postgresql":
+        out = []
+        for row in (await session.execute(_fleet_cost_stmt(since))).mappings():
+            stats = dict(row)
+            for key in ("total_s", "p95_duration_s", "p95_queue_s"):
+                stats[key] = float(stats[key]) if stats[key] is not None else None
+            out.append(stats)
+        return out
+
+    by_workflow: dict[int, list[dict[str, Any]]] = {}
+    for rec in await fleet_cost_records(session, since=since):
+        by_workflow.setdefault(rec["workflow_id"], []).append(rec)
+    out = []
+    for workflow_id, recs in by_workflow.items():
+        durations = [r["duration_s"] for r in recs if r["duration_s"] is not None]
+        queues = [r["queue_s"] for r in recs if r["queue_s"] is not None]
+        out.append(
+            {
+                "workflow_id": workflow_id,
+                "runs": len(recs),
+                "failures": sum(1 for r in recs if r["conclusion"] == "failure"),
+                "total_s": sum(durations),
+                "timed_runs": len(durations),
+                "p95_duration_s": percentile(durations, 95),
+                "p95_queue_s": percentile(queues, 95),
+                "last_run_at": max(
+                    (r["created_at"] for r in recs if r["created_at"]), default=None
+                ),
+            }
+        )
+    return out
+
+
 class LatestRun(NamedTuple):
     """The few run columns the Pipelines graph needs — deliberately *not* the whole ORM row, so
     the heavy ``raw_payload`` JSONB is never fetched for a status annotation (Phase 5.3 / review 3).
@@ -452,6 +524,8 @@ def _open_findings_filter(stmt, *, repo_id, severity, finding_type):
     stmt = stmt.where(AuditFinding.resolved_at.is_(None))
     if repo_id is not None:
         stmt = stmt.where(AuditFinding.repo_id == repo_id)
+    else:  # fleet-wide: must describe the same population as the scorecard
+        stmt = stmt.where(in_watched_repo(AuditFinding.repo_id))
     if severity is not None:
         stmt = stmt.where(AuditFinding.severity == severity)
     if finding_type is not None:
@@ -524,7 +598,7 @@ async def count_open_findings_grouped(session: AsyncSession) -> list[tuple[str, 
     """
     stmt = (
         select(AuditFinding.severity, AuditFinding.finding_type, func.count().label("n"))
-        .where(AuditFinding.resolved_at.is_(None))
+        .where(AuditFinding.resolved_at.is_(None), in_watched_repo(AuditFinding.repo_id))
         .group_by(AuditFinding.severity, AuditFinding.finding_type)
     )
     return [(r.severity, r.finding_type, r.n) for r in (await session.execute(stmt)).all()]
@@ -628,7 +702,24 @@ async def upsert_workflow_relation(
 
 
 async def list_workflow_relations(session: AsyncSession) -> list[WorkflowRelation]:
-    return list((await session.scalars(select(WorkflowRelation))).all())
+    """Every analysed workflow in the *watched* fleet — the shared source for the pipelines graph,
+    radar, advisory, runtime and policy scans."""
+    stmt = select(WorkflowRelation).where(in_watched_repo(WorkflowRelation.repo_id))
+    return list((await session.scalars(stmt)).all())
+
+
+async def prune_workflow_relations(
+    session: AsyncSession, *, repo_id: int, keep_paths: Iterable[str]
+) -> int:
+    """Drop relation rows for workflow files that no longer exist in the repo. ``keep_paths`` is the
+    repo's full current listing (including files that failed to fetch or parse). Returns rows
+    removed."""
+    result = await session.execute(
+        delete(WorkflowRelation).where(
+            WorkflowRelation.repo_id == repo_id, WorkflowRelation.path.not_in(list(keep_paths))
+        )
+    )
+    return result.rowcount
 
 
 async def list_templates(session: AsyncSession) -> list[WorkflowTemplate]:
@@ -767,14 +858,19 @@ async def snapshot_campaign_findings(
     """
     if not repo_ids or not finding_types:
         return 0
-    stmt = select(AuditFinding).where(
-        AuditFinding.resolved_at.is_(None),
-        AuditFinding.repo_id.in_(repo_ids),
-        AuditFinding.finding_type.in_(finding_types),
-    )
-    findings = list((await session.scalars(stmt)).all())
-    if not findings:
-        return 0
+    findings = []
+    for i in range(0, len(repo_ids), _IN_CHUNK):
+        stmt = select(
+            AuditFinding.repo_id,
+            AuditFinding.fingerprint,
+            AuditFinding.finding_type,
+            AuditFinding.severity,
+        ).where(
+            AuditFinding.resolved_at.is_(None),
+            AuditFinding.repo_id.in_(repo_ids[i : i + _IN_CHUNK]),
+            AuditFinding.finding_type.in_(finding_types),
+        )
+        findings.extend((await session.execute(stmt)).all())
     # Idempotent per (campaign, fingerprint) via the unique constraint — a re-snapshot (retry) skips
     # rows already recorded rather than raising IntegrityError.
     rows = [
@@ -787,12 +883,12 @@ async def snapshot_campaign_findings(
         }
         for f in findings
     ]
-    stmt = (
-        _conflict_insert(session)(CampaignFinding)
-        .values(rows)
-        .on_conflict_do_nothing(index_elements=["campaign_id", "fingerprint"])
-    )
-    await session.execute(stmt)
+    for i in range(0, len(rows), _INSERT_CHUNK):
+        await session.execute(
+            _conflict_insert(session)(CampaignFinding)
+            .values(rows[i : i + _INSERT_CHUNK])
+            .on_conflict_do_nothing(index_elements=["campaign_id", "fingerprint"])
+        )
     return len(findings)
 
 
@@ -1156,10 +1252,9 @@ async def prune_job_payloads(
     Jobs have no created_at; age is judged by ``completed_at``, falling back to ``started_at``.
     Rows with neither timestamp are left alone — they can't be aged. Batched like the run prune.
     """
-    age = case(
-        (WorkflowJob.completed_at.is_not(None), WorkflowJob.completed_at),
-        else_=WorkflowJob.started_at,
-    )
+    # Spelled exactly like the ``ix_workflow_jobs_completed_prune`` index expression (0011):
+    # Postgres matches those structurally, so the equivalent CASE scanned the table (P2 #35).
+    age = func.coalesce(WorkflowJob.completed_at, WorkflowJob.started_at)
     pruned = 0
     while True:
         ids = (

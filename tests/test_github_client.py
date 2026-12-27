@@ -219,10 +219,24 @@ async def test_list_and_get_workflow_files():
 
 @pytest.mark.asyncio
 async def test_list_workflow_files_missing_dir():
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/repos/acme/infra":
+            return httpx.Response(200, json={"id": 1})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        gh = GitHubClient("tok", client=client, api_url="https://api.github.com")
+        assert await gh.list_workflow_files("acme", "infra") == []
+
+
+@pytest.mark.asyncio
+async def test_list_workflow_files_raises_when_the_repo_is_not_visible():
+    """Lost App access also 404s. Reading it as "no workflows" would resolve every finding."""
     transport = httpx.MockTransport(lambda r: httpx.Response(404, json={"message": "Not Found"}))
     async with httpx.AsyncClient(transport=transport) as client:
         gh = GitHubClient("tok", client=client, api_url="https://api.github.com")
-        assert await gh.list_workflow_files("acme", "norepo") == []
+        with pytest.raises(httpx.HTTPStatusError):
+            await gh.list_workflow_files("acme", "gone")
 
 
 @pytest.mark.asyncio
