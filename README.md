@@ -15,9 +15,10 @@ Every fix ships as a reviewable pull request.
 </div>
 
 > [!WARNING]
-> **🚧 Preview — not production-ready.** ActionsPlane has not yet been validated against a real GitHub org
-> end-to-end. Do not point it at production repositories. Evaluate in a sandbox only; interfaces and schema may
-> change without notice.
+> **🚧 Preview — not production-ready.** The full loop (install → ingest → audit → dry-run → merged PR →
+> findings resolved) has been validated end-to-end against a real GitHub App on lab repositories, but not at
+> org scale. Interfaces and schema may still change without notice — evaluate in a sandbox before pointing it
+> at repositories you care about.
 
 ---
 
@@ -46,9 +47,34 @@ Existing tools each cover a fragment: scanners find problems in one repo, bots b
 
 **✅ Verified-closed** — a campaign doesn't just open PRs, it **proves the fix landed**. At create it snapshots the findings it targets; after the PRs merge, re-auditing the repos confirms which are actually resolved — the campaign reports *"resolved 41/47"* with a per-repo breakdown, so you can see fleet posture move, not just PR counts. **Export evidence** downloads a tamper-evident compliance bundle (printable HTML report + machine-readable JSON + SHA-256 manifest) for any campaign.
 
+**⏳ Deprecation radar** — GitHub's dated retirements (runner images, action majors) joined against your fleet and sorted by deadline, each with a one-click migration campaign. It sees **through SHA pins** — a pinned commit is resolved back to the tag it is, so the fleets that took the pinning advice aren't the ones under-reported — and reads **transitively** into the actions you consume, catching the `node20` runtime buried inside a composite action your workflows never name.
+
+**⚖️ Governance posture** — what actually protects your default branches: effective rules per repo (own + inherited org rulesets + legacy protection), rolled up fleet-wide. Then the check that matters — a spot scan of recent commits, using GitHub's own commit→PR association, that answers *"did anything land without review anyway?"* Protection describes intent; this reports what happened.
+
 **🔑 Roles & access** — role-based access control with named API tokens: **viewer** (read-only), **operator** (run campaigns, apply fixes), **admin** (manage tokens). Admins mint scoped, revocable tokens from the UI (the secret is shown once; only its hash is stored), and every mutation records *which* token performed it. The legacy env tokens still work (`ACTIONSPLANE_API_TOKEN` = admin, `ACTIONSPLANE_API_READ_TOKEN` = viewer); OIDC/SSO maps onto the same roles later.
 
 **No GitHub App? Offline mode** pulls workflows/runs for any list of public repos over the public API — full dashboard, no webhooks. And `actionsplane audit local .` scans a local checkout as a CI gate (non-zero exit on findings).
+
+## What it looks like
+
+<div align="center">
+
+<img src=".github/assets/screenshots/home-dark.png" alt="Home dashboard — fleet posture, attention strip, and per-tab deep links" width="100%">
+
+<em>Home — customizable widgets over the fleet read model; every card deep-links into its tab.</em>
+
+</div>
+
+|  |  |
+|---|---|
+| <img src=".github/assets/screenshots/security-dark.png" alt="Security tab — findings with severity and one-click Fix"> | <img src=".github/assets/screenshots/campaign-detail-dark.png" alt="Campaign detail — verified-closed count, per-repo breakdown, PR links"> |
+| **Security** — findings with a lifecycle, per-repo posture, and a **Fix** that previews the exact diff before it opens a PR. | **Verified closed** — the campaign proves its fixes landed: targeted findings snapshotted at create, re-audited after merge. |
+| <img src=".github/assets/screenshots/radar-dark.png" alt="Deprecation radar — deadline-sorted retirements with one-click migrations"> | <img src=".github/assets/screenshots/policy-dark.png" alt="Policy tab — SHA-pin readiness hero and branch-protection rollup"> |
+| **Radar** — dated deprecations sorted by deadline. Note the top row: a **SHA-pinned** `upload-artifact` still caught, because the pin was resolved back to `v3.1.3`. | **Policy** — simulate a ruleset before enforcing it, lead with the SHA-pin lane that is enforceable *today*, and read the fleet's real branch protection. |
+| <img src=".github/assets/screenshots/cost-dark.png" alt="Cost tab — longest-running and most-expensive workflows"> | <img src=".github/assets/screenshots/pipelines-light.png" alt="Pipelines graph in the light Blueprint theme"> |
+| **Cost** — longest-running and most-expensive workflows (Actions-minutes proxy) and queue-latency outliers, with optimization advice. | **Pipelines** — cross-repo trigger chains down to the failing step. Shown in the light *Blueprint* theme; both themes ship. |
+
+<sub>Screenshots are the built-in demo dataset (`scripts/seed_local.py`) — which is why the header badge reads <b>SEEDED</b> rather than a live fleet.</sub>
 
 ## Quickstart
 
@@ -56,10 +82,11 @@ Existing tools each cover a fragment: scanners find problems in one repo, bots b
 default) keeps them auto-updated as new versions ship:
 
 ```sh
-docker compose -f deploy/docker-compose.ghcr.yml pull
-docker compose -f deploy/docker-compose.ghcr.yml up -d
+cp .env.example .env              # set POSTGRES_PASSWORD + REDIS_PASSWORD (openssl rand -hex 24)
+docker compose --env-file .env -f deploy/docker-compose.ghcr.yml pull
+docker compose --env-file .env -f deploy/docker-compose.ghcr.yml up -d
 
-open http://localhost:3001        # dashboard
+open http://localhost:3001        # dashboard (bound to 127.0.0.1 — see deploy/README.md to widen)
 open http://localhost:8000/docs   # API
 ```
 
@@ -69,10 +96,11 @@ open http://localhost:8000/docs   # API
 **Or build from source** (the dev sandbox):
 
 ```sh
-# full local stack: Postgres + Redis + API + ingestor + worker, auto-migrated
-docker compose -f deploy/docker-compose.full.yml up --build
+# full local stack: Postgres + Redis + API + ingestor + worker, auto-migrated (same .env as above)
+docker compose --env-file .env -f deploy/docker-compose.full.yml up --build
 
-# demo data, no GitHub App needed:
+# demo data, no GitHub App needed — the dataset every screenshot above was taken from
+# (4 repos, runs with step trees, findings, drift, pipelines, radar hits, campaigns):
 PYTHONPATH=src python scripts/seed_local.py
 ```
 
@@ -106,13 +134,25 @@ read-only containers, default-deny NetworkPolicies, Redis auth, ingress TLS, two
 
 ## How it's built
 
-FastAPI + SQLAlchemy (async) + Postgres + Redis/arq worker; React + Vite + TanStack Query frontend with SSE live updates; Typer CLI; optional OpenTelemetry tracing end-to-end. 340+ hermetic tests incl. hypothesis property tests on the YAML-edit engine.
+FastAPI + SQLAlchemy (async) + Postgres + Redis/arq worker; React + Vite + TanStack Query frontend with SSE live updates; Typer CLI; optional OpenTelemetry tracing end-to-end. 400+ hermetic tests incl. hypothesis property tests on the YAML-edit engine.
 
 **Design principles:** GitHub App, never PATs · webhooks first, polling only as reconciliation · **all edits via PRs**, never a direct push · AST, not regex — edits preserve comments and formatting · fail-closed write gates · self-hosted, no SaaS dependency.
 
 ## Project status & roadmap
 
-v1 feature-complete and hardened in a local sandbox, with live validation against a real GitHub org proven end-to-end. Recent work: the **verified-closed loop** (campaigns prove their fixes landed), a fleet **Cost/time** view with optimization advice, a **SHA-pin readiness** lane, an in-app **Activity** trail, **Drift → template-sync** campaigns, notifications (Slack/webhook/email), and a GHCR image pipeline with auto-reload. Next: continuous advisory watch, consumer-graph/blast-radius incident mode, and compliance evidence export.
+Feature-complete and hardened in a sandbox; the full install → ingest → audit → dry-run → merged PR → findings-resolved loop is proven against a real GitHub App.
+
+The product now closes the loop it set out to close — find fleet-wide problems, open the PRs, **prove they landed**, and export the evidence:
+
+- **Verified-closed campaigns** — targeted findings are snapshotted at create, so after the PRs merge a re-audit reports *"resolved 41/47"*, not just PR counts.
+- **Compliance evidence export** — a tamper-evident bundle per campaign (printable HTML + JSON + SHA-256 manifest).
+- **Advisory watch** — GHSA for the `actions` ecosystem, joined against the actions your fleet uses, alerting the first time a match appears.
+- **RBAC with named tokens** — viewer / operator / admin, minted and revoked from the UI, with every mutation attributed.
+- **Radar that sees through a SHA pin, and through the action itself** — pinned commits resolve back to their version, and the runtime scan reads the `runs.using` inside consumed (and composite-nested) actions.
+- **Governance posture** — effective branch protection per repo, plus a direct-push spot check against GitHub's commit→PR association.
+- **Bulk-edit ops** — `pin-shas`, `set-permissions`, `swap-runs-on`, `bump-action-version`, `add-concurrency`, `inject-step`, `sync-template`. All preview-then-apply, all idempotent.
+
+**Next:** consumer graph / blast-radius incident mode (D8), a zizmor `--fix` autofix runner (D1), the fleet-aware regression gate that stops fixed findings creeping back (N5), and OIDC/SSO onto the existing roles. Two items stay blocked on GitHub previews: lockfile (`dependencies:`) coverage and allowed-actions/ruleset posture as IaC drift.
 
 ## Contributing
 
