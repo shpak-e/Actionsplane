@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useHasOperateToken } from "../lib/auth";
+import { useWriteGate } from "../hooks/useWriteGate";
 import { IconCheck, IconRefresh } from "./ui";
 
 /**
@@ -9,21 +9,24 @@ import { IconCheck, IconRefresh } from "./ui";
  * scope) surface in the tooltip and turn the control red.
  *
  * Hidden entirely until an operate token is set (via the header key menu): without one the write
- * would fail closed 401/403, so a dead button is worse than none (review 4, NEW-3).
+ * would fail closed 401/403, so a dead button is worse than none (review 4, NEW-3). A token that
+ * authenticates but can't write (viewer role) gets a disabled button that says why instead.
  */
 export function RerunButton({ runId, withLabel = false }: { runId: number; withLabel?: boolean }) {
-  const hasToken = useHasOperateToken();
+  const gate = useWriteGate("operate");
   const qc = useQueryClient();
   const m = useMutation({
     mutationFn: () => api.rerun(runId),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["runs"] }),
   });
 
-  if (!hasToken) return null;
+  if (gate.needsToken) return null;
 
-  const title = m.isError
-    ? `Re-run failed: ${(m.error as Error).message}`
-    : "Re-run this workflow on GitHub (needs the App + actions:write)";
+  const title = gate.reason
+    ? gate.reason
+    : m.isError
+      ? `Re-run failed: ${(m.error as Error).message}`
+      : "Re-run this workflow on GitHub (needs the App + actions:write)";
   const label = m.isPending ? "Re-running…" : m.isSuccess ? "Requested" : "Re-run";
 
   return (
@@ -34,7 +37,7 @@ export function RerunButton({ runId, withLabel = false }: { runId: number; withL
         e.stopPropagation();
         m.mutate();
       }}
-      disabled={m.isPending}
+      disabled={!gate.ok || m.isPending}
       title={title}
       aria-label="Re-run workflow"
     >

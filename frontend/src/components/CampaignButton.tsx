@@ -1,16 +1,20 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { promptForToken, useHasOperateToken } from "../lib/auth";
+import { promptForToken } from "../lib/auth";
 import { operationLabel } from "../lib/labels";
 import { useRepos } from "../hooks/useRepos";
+import { useWriteGate } from "../hooks/useWriteGate";
 import { ExternalLink, IconArrowRight, IconCheck, IconExternal, IconX } from "./ui";
 
 /**
- * One-click fleet remediation: create a campaign (computes the dry-run diff, no writes), show the
- * per-repo preview, then open PRs on explicit confirm. Shared by the Policy simulator and the
- * Deprecation Radar so a fixable rule/entry becomes a reviewed PR wave in two clicks.
+ * Fleet remediation: on an explicit "Preview" click create a campaign (computes the dry-run diff,
+ * no GitHub writes), show the per-repo preview, then open PRs on explicit confirm. Shared by the
+ * Policy simulator and the Deprecation Radar so a fixable rule/entry becomes a reviewed PR wave.
+ *
+ * Opening the popover alone creates nothing — a dry run still persists a campaign + audit row, so
+ * it must be a deliberate click, not a side effect of looking.
  */
 export function CampaignButton({
   name,
@@ -27,24 +31,41 @@ export function CampaignButton({
 }) {
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
-  const hasToken = useHasOperateToken();
+  const gate = useWriteGate();
   const { byId } = useRepos();
   const qc = useQueryClient();
 
+  // Identity of what a dry run would target. The parent re-renders with new repoIds/params as the
+  // user edits a policy or the radar refreshes; a preview computed for the old inputs must not be
+  // shown (or applied) for the new ones.
+  const inputsKey = JSON.stringify([name, operation, repoIds, params ?? null]);
+
   const create = useMutation({
-    mutationFn: () => api.createCampaign({ name, operation, repo_ids: repoIds, params }),
+    // The key rides along as the mutation variable so `create.variables` records which inputs the
+    // result belongs to; the closure reads the same render's values.
+    mutationFn: (_key: string) => api.createCampaign({ name, operation, repo_ids: repoIds, params }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["campaigns"] }),
   });
   const apply = useMutation({
     mutationFn: (id: number) => api.applyCampaign(id),
     onSuccess: () => {
-      for (const k of ["findings", "scorecard", "drift"]) qc.invalidateQueries({ queryKey: [k] });
+      for (const k of ["findings", "scorecard", "drift", "campaigns"]) qc.invalidateQueries({ queryKey: [k] });
     },
   });
 
-  const campaign = apply.data ?? create.data;
-  const ready = (create.data?.targets ?? []).filter(
-    (t) => t.status === "dry-run-ok" && t.diff_preview,
-  );
+  // Inputs changed → drop the old preview/apply result (the guard below covers the render before
+  // this effect runs).
+  const { reset: resetCreate } = create;
+  const { reset: resetApply } = apply;
+  useEffect(() => {
+    resetCreate();
+    resetApply();
+  }, [inputsKey, resetCreate, resetApply]);
+
+  const fresh = create.variables === inputsKey;
+  const created = fresh ? create.data : undefined;
+  const campaign = (fresh ? apply.data : undefined) ?? created;
+  const ready = (created?.targets ?? []).filter((t) => t.status === "dry-run-ok" && t.diff_preview);
 
   function open() {
     const r = btnRef.current?.getBoundingClientRect();
@@ -53,7 +74,6 @@ export function CampaignButton({
     const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
     const top = r.bottom + 260 > window.innerHeight ? Math.max(8, r.top - 8) : r.bottom + 6;
     setPos({ top, left });
-    if (!create.data && !create.isPending) create.mutate();
   }
 
   return (
@@ -61,11 +81,13 @@ export function CampaignButton({
       <button
         ref={btnRef}
         className="btn sm primary"
-        onClick={() => (!hasToken ? promptForToken() : pos ? setPos(null) : open())}
-        disabled={repoIds.length === 0}
+        onClick={() => (gate.needsToken ? promptForToken() : pos ? setPos(null) : open())}
+        // A server with bulk edits off (or a read-only token) will never get the write accepted,
+        // so say so here rather than let the click fail with a 403 after the dry run has run.
+        disabled={repoIds.length === 0 || gate.disabledOnServer || gate.readOnly}
         title={
-          !hasToken
-            ? "Set an operate token to run this fix"
+          gate.reason
+            ? gate.reason
             : repoIds.length === 0
               ? "No fixable repos"
               : `${label} across ${repoIds.length} repo(s) · ${operationLabel(operation)}`
@@ -83,18 +105,36 @@ export function CampaignButton({
                 {operationLabel(operation)} · {repoIds.length} repo{repoIds.length === 1 ? "" : "s"}
               </div>
 
-              {create.isPending && <p className="settings-hint">Computing dry-run diffs…</p>}
-              {create.isError && (
+              {!created && (
+                <>
+                  <p className="settings-hint">
+                    Preview computes the per-repo diffs as a dry run — nothing is written to GitHub
+                    until you confirm.
+                  </p>
+                  <button
+                    className="btn sm"
+                    disabled={create.isPending || repoIds.length === 0}
+                    onClick={() => create.mutate(inputsKey)}
+                  >
+                    {create.isPending
+                      ? "Computing dry-run diffs…"
+                      : fresh && create.isError
+                        ? "Retry preview"
+                        : "Preview changes"}
+                  </button>
+                </>
+              )}
+              {fresh && create.isError && (
                 <div className="toast err">
                   <IconX /> {(create.error as Error).message}
                 </div>
               )}
 
-              {create.data && (
+              {created && (
                 <>
                   <p className="settings-hint">
-                    {ready.length} of {create.data.targets.length} repo
-                    {create.data.targets.length === 1 ? "" : "s"} have changes to apply.
+                    {ready.length} of {created.targets.length} repo
+                    {created.targets.length === 1 ? "" : "s"} have changes to apply.
                   </p>
                   <ul className="campaign-targets">
                     {campaign!.targets.map((t) => {
@@ -122,8 +162,9 @@ export function CampaignButton({
                   {!apply.data && ready.length > 0 && (
                     <button
                       className="btn sm primary"
-                      disabled={apply.isPending}
-                      onClick={() => apply.mutate(create.data!.id)}
+                      disabled={apply.isPending || !gate.ok}
+                      title={gate.reason ?? undefined}
+                      onClick={() => apply.mutate(created.id)}
                     >
                       <IconArrowRight /> {apply.isPending ? "Opening PRs…" : `Open ${ready.length} PR${ready.length === 1 ? "" : "s"}`}
                     </button>

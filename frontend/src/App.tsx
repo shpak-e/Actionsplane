@@ -42,7 +42,43 @@ import { useMode } from "./hooks/useMode";
 import { useRepos } from "./hooks/useRepos";
 import { useTheme } from "./hooks/useTheme";
 import { promptForToken, useHasOperateToken } from "./lib/auth";
-import type { Run } from "./types";
+import type { Mode, Run } from "./types";
+
+/**
+ * Where this install's data comes from (UI-3). Without it, a demo/seeded database is
+ * indistinguishable from a live fleet — the screens look identical, so an operator can read
+ * seeded findings as their own. Also states whether writes are enabled at all, since that is
+ * the other thing that silently changes what every Fix button will do.
+ */
+const MODE_BADGE: Record<string, { label: string; className: string; hint: string }> = {
+  app: {
+    label: "App",
+    className: "mode-badge app",
+    hint: "Live fleet — a GitHub App is installed; runs arrive by webhook.",
+  },
+  offline: {
+    label: "Offline",
+    className: "mode-badge offline",
+    hint: "No GitHub App — a fixed repo list is pulled read-only when you press Sync.",
+  },
+  seeded: {
+    label: "Seeded",
+    className: "mode-badge seeded",
+    hint: "Demo data. No GitHub App and no offline repo list are configured, so nothing here reflects a real fleet.",
+  },
+};
+
+function ModeBadge({ mode }: { mode: Mode }) {
+  const info = MODE_BADGE[mode.mode];
+  if (!info) return null;
+  const writes = mode.bulk_edits_enabled ? "Writes enabled." : "Writes disabled on this server.";
+  return (
+    <span className={info.className} title={`${info.hint} ${writes}`}>
+      {info.label}
+      {!mode.bulk_edits_enabled && <span className="mode-badge-ro">read-only</span>}
+    </span>
+  );
+}
 
 type Tab =
   | "home"
@@ -219,6 +255,8 @@ export default function App() {
               <div className="tagline">Observe · Audit · Fix — Actions fleet</div>
             </div>
           </div>
+
+          {mode && <ModeBadge mode={mode} />}
 
           {scopeName && (
             <span className="scope-chip" title="This view is filtered to one repository">

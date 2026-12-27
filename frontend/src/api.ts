@@ -5,9 +5,12 @@ import type {
   ApiTokenCreated,
   AuditLogEntry,
   Binding,
+  BranchProtectionReport,
   Campaign,
   CampaignSummary,
+  DirectPushReport,
   DriftDetail,
+  EventTicket,
   Finding,
   FleetCost,
   Identity,
@@ -23,6 +26,7 @@ import type {
   Repo,
   RequireCheckOut,
   Run,
+  RuntimeReport,
   Scorecard,
   SimulationReport,
   Template,
@@ -30,6 +34,28 @@ import type {
 } from "./types";
 
 const BASE = "/api/v1";
+
+/**
+ * An API failure that still carries its HTTP status.
+ *
+ * Callers need to tell "this install isn't wired for that" (503 — no GitHub App) apart from a real
+ * failure: the first is a normal state on an offline/seeded install and deserves an explanation,
+ * not a red "couldn't load data" banner. Sniffing the status out of the message text is fragile,
+ * so it travels on the error.
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+/** True when the failure is the server saying "this capability isn't configured here". */
+export function isUnconfigured(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 503;
+}
 
 /**
  * Attach the operate token (if the user set one) as `Authorization: Bearer`. Sent on reads too:
@@ -43,7 +69,10 @@ function authHeaders(): HeadersInit {
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(`${BASE}${path}`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText} for ${path}`);
+  if (!res.ok) {
+    const detail = await res.json().catch(() => null);
+    throw new ApiError(res.status, detail?.detail || `${res.status} ${res.statusText} for ${path}`);
+  }
   return res.json() as Promise<T>;
 }
 
@@ -57,7 +86,7 @@ async function post<T>(path: string, body?: unknown): Promise<T> {
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
-    throw new Error(detail?.detail || `${res.status} ${res.statusText}`);
+    throw new ApiError(res.status, detail?.detail || `${res.status} ${res.statusText}`);
   }
   return res.json() as Promise<T>;
 }
@@ -72,7 +101,7 @@ async function patch<T>(path: string, body?: unknown): Promise<T> {
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
-    throw new Error(detail?.detail || `${res.status} ${res.statusText}`);
+    throw new ApiError(res.status, detail?.detail || `${res.status} ${res.statusText}`);
   }
   return res.json() as Promise<T>;
 }
@@ -86,7 +115,7 @@ async function download(path: string, fallbackName: string): Promise<void> {
   const res = await fetch(`${BASE}${path}`, { headers: authHeaders() });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
-    throw new Error(detail?.detail || `${res.status} ${res.statusText}`);
+    throw new ApiError(res.status, detail?.detail || `${res.status} ${res.statusText}`);
   }
   const blob = await res.blob();
   const cd = res.headers.get("Content-Disposition") || "";
@@ -105,7 +134,7 @@ async function del<T>(path: string): Promise<T> {
   const res = await fetch(`${BASE}${path}`, { method: "DELETE", headers: authHeaders() });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
-    throw new Error(detail?.detail || `${res.status} ${res.statusText}`);
+    throw new ApiError(res.status, detail?.detail || `${res.status} ${res.statusText}`);
   }
   return res.json() as Promise<T>;
 }
@@ -165,8 +194,12 @@ export const api = {
     require_permissions: boolean;
   }) => post<SimulationReport>("/policy/simulate", body),
   radar: () => get<RadarReport>("/deprecations/radar"),
+  // Reads each consumed action's action.yml from GitHub — on-demand only, never a mount-time query.
+  actionRuntimes: () => get<RuntimeReport>("/deprecations/runtimes"),
   advisories: () => get<AdvisoryReport>("/advisories/watch"),
   me: () => get<Identity>("/access/me"),
+  // Minted with the normal bearer auth right before each SSE connect — see useEventStream.
+  eventTicket: () => post<EventTicket>("/events/ticket"),
   apiTokens: () => get<ApiToken[]>("/access/tokens"),
   createApiToken: (body: { name: string; role: string }) =>
     post<ApiTokenCreated>("/access/tokens", body),
@@ -174,6 +207,9 @@ export const api = {
     del<{ status: string; token_id: number }>(`/access/tokens/${id}`),
   requireCheck: (body: { check: string; repo_ids: number[] }) =>
     post<RequireCheckOut>("/governance/require-check", body),
+  branchProtection: () => get<BranchProtectionReport>("/governance/branch-protection"),
+  // Costs repos × (1 + sample) GitHub calls, so it is on-demand only — never a mount-time query.
+  directPushes: (sample = 20) => get<DirectPushReport>(`/governance/direct-pushes?sample=${sample}`),
   notificationEvents: () => get<NotificationEvent[]>("/notifications/events"),
   notificationChannels: () => get<NotificationChannel[]>("/notifications/channels"),
   createChannel: (body: { kind: string; name: string; config: Record<string, string>; events: string[] }) =>

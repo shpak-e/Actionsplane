@@ -2,7 +2,8 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import { relativeTime } from "../lib/format";
-import { promptForToken, useHasOperateToken } from "../lib/auth";
+import { promptForToken } from "../lib/auth";
+import { useWriteGate } from "../hooks/useWriteGate";
 import {
   EmptyState,
   ErrorBanner,
@@ -67,13 +68,14 @@ function prUrl(detail: Record<string, unknown> | null): string | null {
 }
 
 export function ActivityTab() {
-  const hasToken = useHasOperateToken();
+  // Operator-only on the server, so it waits for the role to resolve — a viewer never fires it.
+  const gate = useWriteGate("operate");
   const [cat, setCat] = useState("all");
   const [q, setQ] = useState("");
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ["audit-log"],
     queryFn: () => api.auditLog({ limit: 250 }),
-    enabled: hasToken,
+    enabled: gate.ok && !gate.pending,
   });
 
   const rows = useMemo(() => {
@@ -89,8 +91,8 @@ export function ActivityTab() {
     });
   }, [data, cat, q]);
 
-  // The trail is operator-level (it names PR URLs + targets), so it needs the operate token.
-  if (!hasToken) {
+  // The trail is operator-level (it names PR URLs + targets), so it needs an operator token.
+  if (!gate.ok) {
     return (
       <section>
         <div className="content-head">
@@ -99,15 +101,20 @@ export function ActivityTab() {
             <div className="sub">Every write ActionsPlane made to your fleet — who, what, when.</div>
           </div>
         </div>
-        <EmptyState icon={<IconActivity size={34} />} title="Set an operate token to view activity">
-          The activity trail names targets and pull-request URLs, so it's gated like a write. Set your
-          operate token to load it.
+        <EmptyState
+          icon={<IconActivity size={34} />}
+          title={gate.readOnly ? "Activity needs an operator token" : "Set an operate token to view activity"}
+        >
+          The activity trail names targets and pull-request URLs, so it's gated like a write.{" "}
+          {gate.reason}
         </EmptyState>
-        <div style={{ textAlign: "center", marginTop: -8 }}>
-          <button className="btn sm primary" onClick={promptForToken}>
-            <IconKey size={13} /> Set operate token
-          </button>
-        </div>
+        {gate.needsToken && (
+          <div style={{ textAlign: "center", marginTop: -8 }}>
+            <button className="btn sm primary" onClick={promptForToken}>
+              <IconKey size={13} /> Set operate token
+            </button>
+          </div>
+        )}
       </section>
     );
   }
@@ -143,7 +150,7 @@ export function ActivityTab() {
 
       {isError ? (
         <ErrorBanner error={error} />
-      ) : isLoading ? (
+      ) : isLoading || gate.pending ? (
         <TableSkeleton />
       ) : rows.length === 0 ? (
         <EmptyState icon={<IconActivity size={34} />} title="Nothing here yet">

@@ -6,6 +6,7 @@ export const OPERATION_LABEL: Record<string, string> = {
   "bump-action-version": "Upgrade action version",
   "add-concurrency": "Add a concurrency group",
   "inject-step": "Add a step",
+  "sync-template": "Sync to canonical template",
 };
 
 export function operationLabel(op: string): string {

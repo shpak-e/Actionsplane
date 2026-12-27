@@ -76,6 +76,13 @@ export interface LiveEnvelope {
   };
 }
 
+/** `POST /events/ticket` — a single-use, short-lived credential for the SSE stream (EventSource
+ * can't send `Authorization`). `ticket` is null in open mode: connect with no query param. */
+export interface EventTicket {
+  ticket: string | null;
+  expires_in: number;
+}
+
 export interface Finding {
   id: number;
   repo_id: number;
@@ -205,6 +212,10 @@ export interface DriftDetail {
 export interface Mode {
   offline: boolean;
   live: boolean;
+  /** Where fleet data comes from: "app" (GitHub App) | "offline" (repo list) | "seeded" (demo). */
+  mode: string;
+  /** Server-side write gate (ACTIONSPLANE_BULK_EDITS_ENABLED) — see `useWriteGate`. */
+  bulk_edits_enabled: boolean;
   repos: string[];
   synced_at: string | null;
 }
@@ -246,6 +257,32 @@ export interface RadarReport {
   as_of: string;
   workflows_scanned: number;
   entries: RadarEntry[];
+}
+
+export interface RuntimeImpact {
+  action: string;
+  ref: string;
+  using: string;
+  replacement: string;
+  status: string; // removed | deprecated
+  deadline: string | null;
+  days_until: number | null;
+  reference: string;
+  /** The composite action that pulls this one in, when the workflow never names it directly. */
+  transitive_via: string | null;
+  workflows: number;
+  repos: number;
+  affected_repo_ids: number[];
+  samples: Array<Record<string, unknown>>;
+}
+
+export interface RuntimeReport {
+  as_of: string;
+  actions_scanned: number;
+  actions_total: number;
+  workflows_scanned: number;
+  unresolved: number;
+  entries: RuntimeImpact[];
 }
 
 export interface AdvisoryImpact {
@@ -300,6 +337,60 @@ export interface RequireCheckResult {
 export interface RequireCheckOut {
   check: string;
   results: RequireCheckResult[];
+}
+
+export interface BranchProtectionRow {
+  repo_id: number;
+  repo: string | null;
+  branch: string;
+  status: string; // protected | partial | unprotected | error
+  detail: string | null;
+  protected: boolean;
+  requires_pull_request: boolean;
+  required_approving_reviews: number;
+  required_checks: string[];
+  blocks_force_push: boolean;
+  rulesets: number;
+  legacy_protection: boolean;
+}
+
+export interface BranchProtectionReport {
+  rollup: {
+    repos: number;
+    scanned: number;
+    protected: number;
+    partial: number;
+    unprotected: number;
+    errors: number;
+    requiring_checks: number;
+  };
+  repos: BranchProtectionRow[];
+}
+
+export interface DirectPushRow {
+  repo_id: number;
+  repo: string | null;
+  branch: string;
+  status: string; // ok | error
+  detail: string | null;
+  sampled: number;
+  direct_pushes: number;
+  via_pull_request: number;
+  actors: Array<{ actor: string; commits: number }>;
+  samples: Array<{ sha: string; author: string | null; message: string | null; committed_at: string | null }>;
+}
+
+export interface DirectPushReport {
+  sample_size: number;
+  rollup: {
+    repos: number;
+    scanned: number;
+    repos_with_direct_pushes: number;
+    direct_pushes: number;
+    commits_sampled: number;
+    errors: number;
+  };
+  repos: DirectPushRow[];
 }
 
 export interface CampaignTarget {

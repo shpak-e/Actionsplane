@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { api } from "../api";
-import { useHasOperateToken } from "../lib/auth";
 import { useRepos } from "../hooks/useRepos";
+import { useWriteGate } from "../hooks/useWriteGate";
 import { IconCheck, IconX } from "./ui";
 
 /**
@@ -12,7 +12,7 @@ import { IconCheck, IconX } from "./ui";
  */
 export function RequireCheckPanel() {
   const [check, setCheck] = useState("build");
-  const hasToken = useHasOperateToken();
+  const gate = useWriteGate();
   const { repos } = useRepos();
   const ids = repos.map((r) => r.id);
 
@@ -40,15 +40,15 @@ export function RequireCheckPanel() {
         />
         <button
           className="btn primary"
-          disabled={!hasToken || !check.trim() || ids.length === 0 || m.isPending}
+          disabled={!gate.ok || !check.trim() || ids.length === 0 || m.isPending}
           onClick={() => m.mutate()}
-          title={hasToken ? "" : "Set an operate token first"}
+          title={gate.reason ?? ""}
         >
           {m.isPending ? "Applying…" : `Require across ${ids.length} repo${ids.length === 1 ? "" : "s"}`}
         </button>
       </div>
 
-      {!hasToken && <p className="settings-hint">Set an operate token (key icon) to enforce.</p>}
+      {gate.reason && <p className="settings-hint">{gate.reason}</p>}
       {m.isError && (
         <div className="toast err">
           <IconX /> {(m.error as Error).message}

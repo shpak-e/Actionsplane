@@ -20,6 +20,10 @@ export function useIdentity() {
   return {
     identity: q.data,
     role,
+    /** Still resolving (only meaningful while a fetch is possible). */
+    isPending: q.isPending,
+    /** Why `/access/me` failed, if it did (an `ApiError` 401 means the token was rejected). */
+    error: q.error,
     isAdmin: role === "admin",
     canWrite: role === "operator" || role === "admin",
   };

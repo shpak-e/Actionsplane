@@ -53,7 +53,32 @@ export function DashboardTab({ onNavigate }: { onNavigate: (tab: string) => void
     (e) => e.status === "overdue" || e.status === "urgent",
   );
 
+  // Which query feeds each widget. A failed fetch (bad token, API down) must never render as the
+  // widget's empty state — "No open findings." on a 401 is a false all-clear — so every widget
+  // checks its source first and shows a neutral "couldn't load" note instead.
+  const SOURCE: Record<WidgetId, { isPending: boolean; isError: boolean; error: unknown }> = {
+    posture: scorecard,
+    severity: scorecard,
+    drift,
+    radar,
+    runs,
+    campaigns,
+    pipelines,
+    fleet: repos,
+  };
+
   function renderWidget(id: WidgetId): React.ReactNode {
+    const src = SOURCE[id];
+    if (src.isError) {
+      const msg = src.error instanceof Error ? src.error.message : String(src.error);
+      return (
+        <div className="dash-empty" title={msg}>
+          Couldn’t load — {msg}
+        </div>
+      );
+    }
+    // Still loading: a dash, not an empty-state sentence that reads as "nothing here".
+    if (src.isPending) return <div className="dash-empty">—</div>;
     switch (id) {
       case "posture":
         return scorecard.data ? (

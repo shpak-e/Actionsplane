@@ -341,6 +341,30 @@ export function StatusBadge({ run }: { run: Run }) {
   return <span className="badge neutral">{run.conclusion ?? "completed"}</span>;
 }
 
+/* ---------- unified diff ---------- */
+
+/**
+ * Render a unified-diff string with per-line +/-/@ coloring. Shared by the campaign detail view
+ * and the per-finding Fix popover so both trust contracts show the *same* rendering of the same
+ * dry-run output — a fix preview should not look different depending on where you opened it.
+ */
+export function DiffBlock({ text, className }: { text: string; className?: string }) {
+  const lines = text.replace(/\n$/, "").split("\n");
+  return (
+    <div className={className ? `diff ${className}` : "diff"}>
+      {lines.map((line, i) => {
+        const head = line[0];
+        const t = head === "+" ? "add" : head === "-" ? "del" : head === "@" ? "meta" : "ctx";
+        return (
+          <div key={i} className={`diff-line ${t}`}>
+            <span className="diff-text">{line || " "}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /* ---------- severity + drift pills ---------- */
 
 const SEV = new Set(["critical", "high", "medium", "low", "info"]);
