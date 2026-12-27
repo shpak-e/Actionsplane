@@ -8,9 +8,10 @@ which entries it hits. The radar service joins this across the fleet into a dead
 inventory.
 
 Dates are the published GitHub schedule as of 2026-07 (see each entry's reference). Keep this list
-reviewed — it is the product's freshness. Known blind spot: a SHA-pinned action hides its version,
-so an action-version entry can't see ``upload-artifact@v3`` behind a bare SHA (the roadmap's
-SHA→dead-version resolution is a follow-up); runner-label entries are unaffected.
+reviewed — it is the product's freshness. SHA-pinned refs no longer hide their version: the audit
+resolves each pinned SHA back to its tag and stores it on the relation descriptor, which
+``match_facts`` consults via ``resolved`` (see :mod:`actionsplane.audit.sha_versions`). A SHA that
+couldn't be resolved is still invisible to action-version entries; runner-label entries never were.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from actionsplane.audit.pins import classify
+from actionsplane.models.enums import PinState
 
 _MAJOR_RE = re.compile(r"^(v?\d+)")
 
@@ -110,10 +112,21 @@ def _major(ref: str | None) -> str | None:
 
 
 def match_facts(
-    runs_on: list[str], uses: list[str], feed: tuple[DeprecationEntry, ...] = FEED
+    runs_on: list[str],
+    uses: list[str],
+    feed: tuple[DeprecationEntry, ...] = FEED,
+    resolved: dict[str, str] | None = None,
 ) -> list[DeprecationHit]:
-    """Pure: which feed entries does this workflow (its runner labels + action refs) hit?"""
+    """Pure: which feed entries does this workflow (its runner labels + action refs) hit?
+
+    ``resolved`` maps a SHA-pinned ``uses:`` ref to the version tag that commit actually is (see
+    :mod:`actionsplane.audit.sha_versions`). Without it a SHA pin hides its version and a dead
+    major slips past the radar — which would penalise exactly the fleets that followed the pinning
+    advice. The resolved tag is only ever *consulted*; a ref whose SHA didn't resolve behaves as
+    before rather than being guessed at.
+    """
     labels = set(runs_on)
+    resolved = resolved or {}
     hits: list[DeprecationHit] = []
     for entry in feed:
         if entry.kind == "runner-label":
@@ -123,7 +136,12 @@ def match_facts(
             want_action, _, want_major = entry.target.partition("@")
             for ref in uses:
                 u = classify(ref)
-                if u.action == want_action and _major(u.ref) == want_major:
-                    hits.append(DeprecationHit(entry, ref))
+                if u.action != want_action:
+                    continue
+                # A SHA pin carries no version; use the tag it resolved to, when we have one.
+                effective = resolved.get(ref) if u.pin_state is PinState.SHA_PINNED else u.ref
+                if _major(effective) == want_major:
+                    matched = f"{ref} ({effective})" if effective != u.ref else ref
+                    hits.append(DeprecationHit(entry, matched))
                     break
     return hits

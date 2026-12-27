@@ -153,9 +153,17 @@ EVENT_TYPES: dict[str, dict[str, str]] = {
         "label": "Deprecation deadline near",
         "description": "A runner/action deprecation is overdue or due within 90 days.",
     },
+    "finding.resolved": {
+        "label": "Finding resolved",
+        "description": "A critical/high finding stops being detected — the fix landed.",
+    },
     "run.failed": {
         "label": "Workflow run failed",
         "description": "A watched workflow run concludes as a failure.",
+    },
+    "drift.detected": {
+        "label": "Workflow drifted from its template",
+        "description": "A bound workflow diverges structurally from its canonical template.",
     },
     "advisory.match": {
         "label": "Security advisory affects the fleet",
@@ -221,11 +229,22 @@ async def _deliver(
         raise ValueError(f"unknown channel kind {channel.kind!r}")
 
 
+# Max channels delivered to at once. Fan-out is concurrent because the slow paths here are all
+# network- or SMTP-bound and independent: delivering serially cost (timeout * channels) on the
+# hot campaign-apply path, so five dead channels could stall an apply for over a minute. Bounded
+# rather than unbounded so a large channel list can't open an arbitrary number of sockets (and,
+# for email, threads) at once.
+_FANOUT_LIMIT = 8
+
+
 async def dispatch(
     session: AsyncSession, event_type: str, *, title: str, body: str, link: str | None = None
 ) -> int:
-    """Deliver an event to every enabled channel subscribed to it. Fail-safe: a broken channel is
-    logged and skipped. Returns the number of channels delivered to."""
+    """Deliver an event to every enabled channel subscribed to it, concurrently.
+
+    Fail-safe: a broken channel is logged and skipped — one bad destination must never break an
+    audit, a campaign apply, or a webhook ingest. Returns the number of channels delivered to.
+    """
     settings = get_settings()
     if not settings.notifications_enabled:
         return 0
@@ -236,12 +255,14 @@ async def dispatch(
     ]
     if not channels:
         return 0
-    delivered = 0
-    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as http:
-        for channel in channels:
+
+    sem = asyncio.Semaphore(_FANOUT_LIMIT)
+
+    async def deliver_one(channel: NotificationChannel, http: httpx.AsyncClient) -> bool:
+        async with sem:
             try:
                 await _deliver(channel, event_type, title, body, link, http)
-                delivered += 1
+                return True
             except Exception as exc:  # one bad channel must never break the caller
                 log.warning(
                     "notification to channel %s (%s) failed: %s",
@@ -249,6 +270,18 @@ async def dispatch(
                     channel.kind,
                     safe_error(exc),
                 )
+                return False
+
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as http:
+        results = await asyncio.gather(
+            *(deliver_one(c, http) for c in channels), return_exceptions=True
+        )
+    delivered = 0
+    for r in results:
+        if isinstance(r, BaseException) and not isinstance(r, Exception):
+            raise r  # CancelledError etc. — never swallow
+        if r is True:
+            delivered += 1
     return delivered
 
 

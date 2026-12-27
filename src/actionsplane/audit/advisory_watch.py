@@ -12,9 +12,11 @@ Two halves:
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from urllib.parse import urlparse
 
 import httpx
 from sqlalchemy import select
@@ -23,9 +25,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from actionsplane.audit.advisory_feed import AdvisoryRecord, match_advisories, parse_advisories
 from actionsplane.db.models import Advisory, Repo, WorkflowRelation
 
+log = logging.getLogger(__name__)
+
 # RFC 5988 Link header: <https://api.github.com/advisories?page=2>; rel="next"
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "moderate": 2, "low": 3, "unknown": 4}
+
+
+def _same_origin(url: str, base_url: str) -> bool:
+    """https and on the configured API host — same rule as ``GitHubClient._same_origin``."""
+    target, base = urlparse(url), urlparse(base_url)
+    return target.scheme == "https" and target.netloc.lower() == base.netloc.lower()
 
 
 def _next_link(header: str | None) -> str | None:
@@ -67,6 +77,11 @@ async def poll_advisories(
             raw.extend(body)
         pages += 1
         next_url = _next_link(resp.headers.get("Link"))
+        if next_url and not _same_origin(next_url, base_url):
+            # The Link header is response data: a hostile proxy / compromised GHES could point it
+            # off-host, and following it would hand over the Authorization header (P1 #21).
+            log.warning("ignoring cross-origin advisory pagination link")
+            next_url = None
         params = None  # subsequent page URLs already carry the query
     return parse_advisories(raw)
 

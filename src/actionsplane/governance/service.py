@@ -15,6 +15,7 @@ import logging
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from actionsplane.api.auth import auth_configured
 from actionsplane.config import get_settings
 from actionsplane.db.repository import get_repo
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
@@ -33,8 +34,8 @@ async def require_check_fleet(
     settings = get_settings()
     if not settings.bulk_edits_enabled:
         raise PermissionError("bulk edits are disabled (set ACTIONSPLANE_BULK_EDITS_ENABLED=true)")
-    if not settings.api_token:
-        raise PermissionError("require-check needs ACTIONSPLANE_API_TOKEN to be configured")
+    if not await auth_configured(session):
+        raise PermissionError("require-check needs API auth (an env or named API token)")
     if not settings.github_app_id or not settings.github_app_private_key_path:
         raise RuntimeError("GitHub App not configured — require-check needs installation access")
 

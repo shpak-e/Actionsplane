@@ -25,4 +25,6 @@ def verify_signature(secret: str, body: bytes, header: str | None) -> bool:
     if not header or not header.startswith(_PREFIX):
         return False
     expected = compute_signature(secret, body)
-    return hmac.compare_digest(expected, header)
+    # Compare bytes: ``compare_digest(str, str)`` raises TypeError on non-ASCII input, and headers
+    # arrive latin-1 decoded — a ``ÿ`` signature would otherwise be an unauthenticated 500.
+    return hmac.compare_digest(expected.encode(), header.encode("utf-8", "surrogateescape"))

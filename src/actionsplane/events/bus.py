@@ -14,6 +14,7 @@ exhaust memory. The reader starts when the first client connects and stops when 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
@@ -86,44 +87,76 @@ class EventHub:
         self._conn: aioredis.Redis | None = None
         self._pubsub: Any = None
         self._lock = asyncio.Lock()
+        self._retry_base = 1.0  # seconds; first reconnect delay after a Redis error
 
     @property
     def subscriber_count(self) -> int:
         return len(self._subscribers)
 
     async def _start(self) -> None:
-        self._conn = self._conn_factory()
-        self._pubsub = self._conn.pubsub()
-        await self._pubsub.subscribe(CHANNEL)
+        await self._connect()
         self._reader = asyncio.create_task(self._read_loop())
 
     async def _stop(self) -> None:
         if self._reader is not None:
             self._reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reader
         if self._pubsub is not None:
-            await self._pubsub.unsubscribe(CHANNEL)
-            await self._pubsub.aclose()
-        if self._conn is not None:
-            await self._conn.aclose()
-        self._reader = self._pubsub = self._conn = None
+            with contextlib.suppress(Exception):
+                await self._pubsub.unsubscribe(CHANNEL)
+        await self._disconnect()
+        self._reader = None
 
     async def _read_loop(self) -> None:
-        try:
-            async for message in self._pubsub.listen():
-                if message.get("type") != "message":
-                    continue
-                data = message["data"]
-                envelope = data.decode() if isinstance(data, bytes) else data
-                for q in list(self._subscribers):
-                    try:
-                        q.put_nowait(envelope)
-                    except asyncio.QueueFull:
-                        # A slow client drops live ticks; the REST read model still corrects it.
-                        log.debug("SSE subscriber queue full — dropping a live tick")
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # a Redis hiccup shouldn't kill the process; the next subscriber restarts
-            log.warning("SSE reader loop ended unexpectedly", exc_info=True)
+        """Relay pubsub messages to every subscriber queue until cancelled.
+
+        A Redis hiccup must not end live updates for good: the old loop logged and *returned*, and
+        since a new reader only starts when the subscriber set goes from empty to non-empty (and
+        the keep-alive pings keep existing tabs connected), the stream stayed silently dead until
+        every tab in the process went away (review 2026-11, P1 #19). Now it reconnects with capped
+        exponential backoff for as long as anyone is subscribed."""
+        backoff = self._retry_base
+        while True:
+            try:
+                if self._pubsub is None:
+                    await self._connect()
+                async for message in self._pubsub.listen():
+                    backoff = self._retry_base
+                    if message.get("type") != "message":
+                        continue
+                    data = message["data"]
+                    envelope = data.decode() if isinstance(data, bytes) else data
+                    for q in list(self._subscribers):
+                        try:
+                            q.put_nowait(envelope)
+                        except asyncio.QueueFull:
+                            # A slow client drops live ticks; the REST read model corrects it.
+                            log.debug("SSE subscriber queue full — dropping a live tick")
+                log.warning("SSE pubsub stream ended; reconnecting")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.warning("SSE reader lost Redis; reconnecting in %.0fs", backoff, exc_info=True)
+            await self._disconnect()
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30.0)
+
+    async def _connect(self) -> None:
+        self._conn = self._conn_factory()
+        self._pubsub = self._conn.pubsub()
+        await self._pubsub.subscribe(CHANNEL)
+
+    async def _disconnect(self) -> None:
+        """Best-effort close of the current pubsub/connection (it may already be broken)."""
+        pubsub, conn = self._pubsub, self._conn
+        self._pubsub = self._conn = None
+        if pubsub is not None:
+            with contextlib.suppress(Exception):
+                await pubsub.aclose()
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                await conn.aclose()
 
     async def subscribe(self) -> AsyncIterator[str]:
         """Yield envelope strings for one client; registers a queue and cleans up on close."""
@@ -153,3 +186,10 @@ _hub = EventHub()
 def subscribe() -> AsyncIterator[str]:
     """Yield JSON envelope strings as they arrive (for the SSE endpoint), via the shared hub."""
     return _hub.subscribe()
+
+
+def at_capacity() -> bool:
+    """True when the shared hub is at its subscriber cap. Checked *before* a stream is opened so
+    the endpoint can answer 503 — which ``EventSource`` treats as fatal — instead of a 200 that
+    closes at once and makes the browser auto-reconnect every few seconds forever."""
+    return _hub.subscriber_count >= get_settings().sse_max_subscribers

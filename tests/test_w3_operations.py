@@ -6,6 +6,7 @@ from actionsplane.executor.operations import (
     OPERATIONS,
     add_concurrency,
     bump_action_version,
+    inject_step,
     set_workflow_permissions,
     swap_runs_on,
     sync_to_template,
@@ -36,8 +37,22 @@ jobs:
 
 
 def test_registry_has_all_w3_ops():
-    for name in ("set-permissions", "swap-runs-on", "bump-action-version", "add-concurrency"):
+    for name in (
+        "set-permissions",
+        "swap-runs-on",
+        "bump-action-version",
+        "add-concurrency",
+        "inject-step",
+    ):
         assert name in OPERATIONS
+
+
+def test_every_registered_op_has_a_dry_run_path():
+    """A campaign labeled with a registry-known op must not blow up at dry-run time: the API
+    accepts any name in OPERATIONS, so the two sets have to stay in lockstep (review §4 L-1)."""
+    from actionsplane.executor.service import _DRY_RUN_SUPPORTED
+
+    assert set(OPERATIONS) == _DRY_RUN_SUPPORTED
 
 
 # --- set-permissions --------------------------------------------------------------------------
@@ -153,3 +168,84 @@ def test_sync_template_noop_when_already_matching():
 def test_sync_template_noop_without_canonical():
     assert sync_to_template(WF_NO_PERMS).changed is False
     assert "sync-template" in OPERATIONS
+
+
+# --- inject-step (the fourth W3 op) --------------------------------------------------------------
+WF_TWO_JOBS = """name: ci
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: make build
+  call:
+    uses: acme/shared/.github/workflows/deploy.yml@v1
+"""
+
+HARDEN = {
+    "name": "Harden runner",
+    "uses": "step-security/harden-runner@v2",
+    "with": {"egress-policy": "audit"},
+}
+
+
+def test_inject_step_prepends_to_every_steps_job():
+    res = inject_step(WF_TWO_JOBS, params={"step": HARDEN})
+    assert res.changed is True
+    # the reusable-workflow job has no `steps:` — it must be skipped, not corrupted
+    assert res.changes == ["job `build`: inject step `Harden runner` (first)"]
+    assert "uses: acme/shared/.github/workflows/deploy.yml@v1" in res.new_text
+    body = res.new_text
+    assert body.index("step-security/harden-runner@v2") < body.index("actions/checkout@v4")
+    assert "egress-policy: audit" in body
+
+
+def test_inject_step_appends_when_position_last():
+    res = inject_step(WF_TWO_JOBS, params={"step": HARDEN, "position": "last"})
+    assert "(last)" in res.changes[0]
+    assert res.new_text.index("step-security/harden-runner") > res.new_text.index("make build")
+
+
+def test_inject_step_is_idempotent_across_refs():
+    once = inject_step(WF_TWO_JOBS, params={"step": HARDEN})
+    twice = inject_step(once.new_text, params={"step": HARDEN})
+    assert twice.changed is False
+    # a *different ref* of the same action is still the same step — don't stack duplicates
+    bumped = dict(HARDEN, uses="step-security/harden-runner@v3")
+    assert inject_step(once.new_text, params={"step": bumped}).changed is False
+
+
+def test_inject_step_scopes_to_named_jobs():
+    wf = WF_TWO_JOBS.replace(
+        "  call:\n    uses: acme/shared/.github/workflows/deploy.yml@v1\n",
+        "  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: make test\n",
+    )
+    res = inject_step(wf, params={"step": HARDEN, "jobs": ["test"]})
+    assert res.changes == ["job `test`: inject step `Harden runner` (first)"]
+    assert res.new_text.count("step-security/harden-runner") == 1
+
+
+def test_inject_step_emits_no_yaml_aliases_across_jobs():
+    """Each job gets its own copy — a shared node would serialize as `&id001` / `*id001`."""
+    wf = WF_TWO_JOBS.replace(
+        "  call:\n    uses: acme/shared/.github/workflows/deploy.yml@v1\n",
+        "  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: make test\n",
+    )
+    res = inject_step(wf, params={"step": HARDEN})
+    assert len(res.changes) == 2
+    assert "*id" not in res.new_text and "&id" not in res.new_text
+    assert res.new_text.count("step-security/harden-runner@v2") == 2
+
+
+def test_inject_step_matches_run_steps_by_name():
+    step = {"name": "Audit egress", "run": "./scripts/audit.sh"}
+    once = inject_step(WF_TWO_JOBS, params={"step": step})
+    assert once.changed is True
+    assert inject_step(once.new_text, params={"step": step}).changed is False
+
+
+def test_inject_step_noop_without_a_step_param():
+    assert inject_step(WF_TWO_JOBS).changed is False
+    assert inject_step(WF_TWO_JOBS, params={"step": "not-a-mapping"}).changed is False
+    assert "inject-step" in OPERATIONS

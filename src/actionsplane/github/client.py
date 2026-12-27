@@ -347,18 +347,26 @@ class GitHubClient:
             raise
         return out
 
-    async def get_file_text(self, owner: str, repo: str, path: str) -> str:
+    async def get_file_text(
+        self, owner: str, repo: str, path: str, *, ref: str | None = None
+    ) -> str:
         """Decoded text content of a file via the contents API (base64 payload).
 
         Routed through the ETag cache (review §5 H3): audit + drift sweeps re-read the same workflow
         bodies every tick, so on the second+ sweep this revalidates with a conditional request that
         GitHub answers 304 (no body transfer, and 304s don't count against the rate-limit budget)
         instead of re-downloading every file. The unchanged content comes back from the cache.
+
+        ``ref`` pins the read to a commit/tag (the cache key includes it) — needed to read a
+        consumed action's ``action.yml`` at exactly the ref a workflow pins (N4).
         """
         if ".." in path.split("/"):
             raise ValueError(f"refusing path traversal in {path!r}")
         safe_path = quote(path)  # keep "/" but encode the rest, preventing URL injection
-        body = await self._get_json(f"{self._repo(owner, repo)}/contents/{safe_path}")
+        body = await self._get_json(
+            f"{self._repo(owner, repo)}/contents/{safe_path}",
+            params={"ref": ref} if ref else None,
+        )
         if not isinstance(body, dict) or "content" not in body:
             raise ValueError(f"unexpected contents payload for {path!r}")
         # The API reports the byte size; reject an oversized file before decoding it into memory.
@@ -520,6 +528,85 @@ class GitHubClient:
         resp.raise_for_status()
         data = resp.json()
         return {"id": data.get("id"), "name": data.get("name")}
+
+    async def list_tags(
+        self, owner: str, repo: str, *, per_page: int = 100, max_pages: int = 3
+    ) -> list[dict[str, Any]]:
+        """List an action repo's tags as ``{"name", "commit": {"sha"}}`` (W8 SHA→version).
+
+        Paginated and bounded: popular actions have a long tail of patch tags, and the versions a
+        deprecation entry cares about are recent, so walking every page would buy nothing.
+        """
+        out: list[dict[str, Any]] = []
+        url = f"{self._repo(owner, repo)}/tags"
+        async for page in self._get_paginated(
+            url, params={"per_page": max(1, min(per_page, 100))}, max_pages=max_pages
+        ):
+            if isinstance(page, list):
+                out.extend(t for t in page if isinstance(t, dict))
+        return out
+
+    async def get_action_metadata(
+        self, owner: str, repo: str, ref: str, *, subpath: str | None = None
+    ) -> str | None:
+        """Fetch a consumed action's ``action.yml`` (or ``action.yaml``) at ``ref`` (N4).
+
+        ``subpath`` is the directory of a nested action (``github/codeql-action/init`` ->
+        ``init``): its metadata lives there, not at the repo root. Returns the file text, or None
+        when the action defines neither (a repo that is only a reusable-workflow host, or one we
+        can't read). Never raises — a single unreadable action must not fail a fleet runtime scan.
+        """
+        prefix = f"{subpath.strip('/')}/" if subpath else ""
+        for name in (f"{prefix}action.yml", f"{prefix}action.yaml"):
+            try:
+                return await self.get_file_text(owner, repo, name, ref=ref)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:
+                    return None  # 403/410/… — stop trying, this repo isn't readable
+            except Exception:
+                return None
+        return None
+
+    async def get_branch(self, owner: str, repo: str, branch: str) -> dict[str, Any]:
+        """Fetch one branch (W7 read). We want ``protected``, which is the only signal that covers
+        **legacy** branch protection — the rules endpoint below reports rulesets only, so a repo
+        protected the old way would otherwise read as wide open."""
+        body = await self._get_json(f"{self._repo(owner, repo)}/branches/{quote(branch, safe='')}")
+        return body if isinstance(body, dict) else {}
+
+    async def get_branch_rules(self, owner: str, repo: str, branch: str) -> list[dict[str, Any]]:
+        """All active ruleset rules that apply to ``branch`` (W7 read).
+
+        Uses ``/rules/branches/{branch}``, which returns the *effective* rules — including ones
+        inherited from org-level rulesets — so the rollup reflects what actually gates a push
+        rather than only what this repo declares. Read-only; needs no admin grant, unlike the
+        legacy protection endpoint.
+        """
+        url = f"{self._repo(owner, repo)}/rules/branches/{quote(branch, safe='')}"
+        body = await self._get_json(url)
+        return [r for r in body if isinstance(r, dict)] if isinstance(body, list) else []
+
+    async def list_commits(
+        self, owner: str, repo: str, *, sha: str | None = None, per_page: int = 30
+    ) -> list[dict[str, Any]]:
+        """Recent commits, newest first (optionally on a specific branch/ref). One page only —
+        the direct-push scan deliberately samples rather than walking history."""
+        params: dict[str, Any] = {"per_page": max(1, min(per_page, 100))}
+        if sha:
+            params["sha"] = sha
+        body = await self._get_json(f"{self._repo(owner, repo)}/commits", params=params)
+        return [c for c in body if isinstance(c, dict)] if isinstance(body, list) else []
+
+    async def list_pulls_for_commit(self, owner: str, repo: str, sha: str) -> list[dict[str, Any]]:
+        """Pull requests associated with a commit (W7 direct-push detection).
+
+        This is GitHub's own commit→PR association, so it is correct across merge, squash **and**
+        rebase strategies — a heuristic on commit messages or parent counts is not. An empty list
+        means the commit reached the branch without ever being in a PR.
+        """
+        url = f"{self._repo(owner, repo)}/commits/{quote(sha, safe='')}/pulls"
+        body = await self._get_json(url)
+        return [p for p in body if isinstance(p, dict)] if isinstance(body, list) else []
 
     async def upload_sarif(
         self,

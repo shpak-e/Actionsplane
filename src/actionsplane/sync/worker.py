@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
 import httpx
-from arq import cron
+from arq import Retry, cron
 from arq.connections import RedisSettings
 
 from actionsplane.audit.advisory_watch import advisory_rows, poll_advisories
@@ -27,8 +27,10 @@ from actionsplane.audit.sarif_service import upload_repo_sarif
 from actionsplane.audit.service import audit_repo
 from actionsplane.config import get_settings
 from actionsplane.db.base import get_sessionmaker
+from actionsplane.db.models import WorkflowRun
 from actionsplane.db.repository import (
     claim_lease,
+    clear_notified,
     create_binding,
     get_repo,
     list_repos,
@@ -51,6 +53,7 @@ from actionsplane.events import publish
 from actionsplane.github.client import GitHubClient
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
 from actionsplane.ingestor import events
+from actionsplane.models.enums import DriftSeverity
 from actionsplane.notifications import dispatch_once
 from actionsplane.observability import continue_trace, setup_tracing
 from actionsplane.sync.concurrency import bounded_gather
@@ -65,19 +68,24 @@ _HOLDER = f"{socket.gethostname()}:{os.getpid()}"
 _SWEEP_JOB_TIMEOUT = 900  # seconds
 
 
-async def _claim_sweep_lease(name: str, ttl_seconds: int, *, quiet: bool = False) -> bool:
+async def _claim_sweep_lease(name: str, ttl_seconds: int, *, refresh: bool = False) -> bool:
     """Claim the single-flight lease for one cron sweep; False → another replica has it.
 
     Makes the sweeps safe at worker ``replicas > 1``: every replica's cron fires, but only the
     claimant proceeds. The TTL covers the tick (and clock skew between replicas) while expiring
-    before the next one, so a crashed holder can never wedge a sweep permanently. ``quiet``
-    suppresses the skip log for heartbeat self-refreshes (which own the lease and always succeed).
+    before the next one, so a crashed holder can never wedge a sweep permanently. ``refresh`` is
+    the heartbeat self-refresh: it may extend a lease this worker already holds (and logs nothing
+    on failure); a plain claim only takes a free/expired lease.
     """
     async with get_sessionmaker()() as session:
         ok = await claim_lease(
-            session, name=f"sweep:{name}", holder=_HOLDER, ttl_seconds=ttl_seconds
+            session,
+            name=f"sweep:{name}",
+            holder=_HOLDER,
+            ttl_seconds=ttl_seconds,
+            refresh=refresh,
         )
-    if not ok and not quiet:
+    if not ok and not refresh:
         log.info("skipping %s sweep: lease held by another worker", name)
     return ok
 
@@ -110,7 +118,7 @@ async def _sweep_lease(
         async def _heartbeat() -> None:
             while True:
                 await asyncio.sleep(heartbeat_seconds)
-                await _claim_sweep_lease(name, ttl_seconds, quiet=True)  # self-refresh
+                await _claim_sweep_lease(name, ttl_seconds, refresh=True)  # self-refresh
 
         beat = asyncio.create_task(_heartbeat())
     try:
@@ -177,8 +185,17 @@ async def process_event(
         return await _process_event(ctx, event, payload)
 
 
+# A ``workflow_job`` can arrive before its ``workflow_run`` (GitHub doesn't order deliveries), and
+# the job row FK-references the run. The delivery is already recorded as processed, so a failure
+# here would lose the job for good (GitHub's redelivery is dropped as a duplicate and nothing
+# re-polls jobs). Instead the job is retried with a growing delay while the run event lands.
+_JOB_PARENT_MAX_TRIES = 5
+_JOB_PARENT_RETRY_STEP = 5  # seconds, multiplied by the try number
+
+
 async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
     sessionmaker = get_sessionmaker()
+    live: list[tuple[str, dict[str, Any]]] = []  # published only after the commit
     async with sessionmaker() as session:
         if event == "workflow_run":
             repo = events.normalize_repo(payload)
@@ -191,7 +208,7 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
                 await upsert_workflow(session, wf)
             run = events.normalize_workflow_run(payload)
             await upsert_run(session, run)
-            await publish("run", run)
+            live.append(("run", run))
             wr = payload["workflow_run"]
             if wr.get("status") == "completed" and wr.get("conclusion") == "failure":
                 slug = (payload.get("repository") or {}).get("full_name", "?")
@@ -206,8 +223,14 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
                 )
         elif event == "workflow_job":
             job = events.normalize_workflow_job(payload)
+            if await session.get(WorkflowRun, job["run_id"]) is None:
+                tries = int(ctx.get("job_try") or 1)
+                if tries < _JOB_PARENT_MAX_TRIES:
+                    raise Retry(defer=tries * _JOB_PARENT_RETRY_STEP)
+                log.warning("dropping job %s: run %s never arrived", job["id"], job["run_id"])
+                return event
             await upsert_job(session, job)
-            await publish("job", job)
+            live.append(("job", job))
         elif event in ("installation", "installation_repositories"):
             inst = events.normalize_installation(payload)
             await upsert_installation(session, inst)
@@ -217,6 +240,13 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
             repo_id = payload["repository"]["id"]
             await ctx["redis"].enqueue_job("audit_repo_task", repo_id)
         await session.commit()
+    # Live ticks go out only once the write is durable, and a Redis publish error must not undo
+    # it — the old order published before the commit, so a pub/sub hiccup rolled the run back.
+    for kind, row in live:
+        try:
+            await publish(kind, row)
+        except Exception:
+            log.warning("live-update publish failed for %s %s", kind, row.get("id"), exc_info=True)
     return event
 
 
@@ -334,10 +364,20 @@ async def audit_repo_task(ctx: dict, repo_id: int) -> int:
         repo = await get_repo(session, repo_id)
         if repo is None:
             return 0
+        # End the read transaction (objects stay loaded: expire_on_commit=False) so no pooled
+        # connection sits idle-in-transaction across audit_repo's GitHub fetch phase (P1 #20).
+        await session.commit()
         gh = await client_for_installation(repo.installation_id, http=http, jwt=app_jwt())
         written = await audit_repo(session, gh, repo)
         await _maybe_upload_sarif(session, gh, repo)
         return written
+
+
+# Drift severities worth alerting on. "identical"/"minor" (whitespace + comments) is where most of
+# a healthy fleet lives, so alerting on those would drown the signal.
+_DRIFT_ALERT_SEVERITIES = frozenset(
+    {DriftSeverity.CONTENT_DRIFT.value, DriftSeverity.STRUCTURAL_DRIFT.value}
+)
 
 
 async def drift_sweep(ctx: dict) -> int:
@@ -385,6 +425,32 @@ async def drift_sweep(ctx: dict) -> int:
                 binding = await create_binding(s, repo_id=repo.id, template_id=tpl_id, path=path)
                 await update_binding_drift(s, binding, severity=severity)
             await s.commit()
+            # Alert on meaningful divergence only ("minor"/"identical" is the steady state of any
+            # real fleet and would be pure noise). Keyed by severity as well as path, so a binding
+            # sitting at the same severity stays quiet while a *change* in how far it has drifted
+            # alerts again.
+            slug = f"{repo.owner}/{repo.name}"
+            # A binding back at a quiet severity ends its drift episode: release its alert keys so
+            # drifting again later alerts again (the ledger used to silence a path forever).
+            settled = [
+                f"drift:{repo.id}:{path}:{sev}"
+                for path, _tpl_id, severity in scored
+                if severity not in _DRIFT_ALERT_SEVERITIES
+                for sev in _DRIFT_ALERT_SEVERITIES
+            ]
+            if settled:
+                await clear_notified(s, settled)
+                await s.commit()
+            for path, _tpl_id, severity in scored:
+                if severity not in _DRIFT_ALERT_SEVERITIES:
+                    continue
+                await dispatch_once(
+                    s,
+                    f"drift:{repo.id}:{path}:{severity}",
+                    "drift.detected",
+                    title=f"Workflow drifted ({severity}) — {slug}",
+                    body=f"{path} no longer matches its canonical template ({severity} drift).",
+                )
         return len(scored)
 
     async with httpx.AsyncClient(timeout=30) as http:
@@ -465,16 +531,17 @@ async def advisory_watch_sweep(ctx: dict) -> int:
     The poll runs regardless of the notifications switch (it keeps the watch endpoint's data fresh);
     a poll failure is non-fatal — the fleet scan falls back to the last-known advisories. Alerts are
     gated on ``notifications_enabled`` and de-duped via the ledger so each (advisory, action) fires
-    once. Returns the number of alerts sent. GHSA's ``/advisories`` is public, so this works without
-    a GitHub App; when one is configured its JWT is used for a higher rate limit.
+    once. Returns the number of alerts sent. GHSA's ``/advisories`` is public, so this works
+    unauthenticated; a configured PAT (``github_token``) only raises the rate limit.
+
+    The App JWT is deliberately never used here: it is the most powerful credential in the system
+    (it mints installation tokens for every installation) and belongs only on ``/app/*`` calls —
+    not on a paginated public endpoint whose next-page links come from response headers (P1 #21).
     """
     if not await _claim_sweep_lease("advisory_watch", ttl_seconds=3600):
         return 0
     settings = get_settings()
-    try:
-        token = app_jwt()
-    except RuntimeError:
-        token = None  # no App configured — GHSA is still reachable unauthenticated
+    token = settings.github_token or None
     async with get_sessionmaker()() as session:
         try:
             async with httpx.AsyncClient(timeout=30) as http:
@@ -519,7 +586,9 @@ class WorkerSettings:
     functions: ClassVar[list] = [process_event, audit_repo_task]
     cron_jobs: ClassVar[list] = [
         cron(reconcile, minute=set(range(0, 60, 5))),  # every 5 min
-        cron(audit_all, hour=set(range(0, 24, 6))),  # every 6 h: org-wide audit sweep
+        # minute={0} is load-bearing: arq treats an omitted minute as "every minute", so without
+        # it the fleet audit re-fired 60x per window (review 2026-11, P0 #1).
+        cron(audit_all, hour=set(range(0, 24, 6)), minute={0}),  # every 6 h: org-wide audit
         cron(drift_sweep, hour=set(range(0, 24, 6)), minute={30}),  # every 6 h: drift sweep
         cron(prune_retention, hour={4}, minute={45}),  # daily: payload retention (Phase 5.6)
         cron(radar_alert_sweep, hour={6}, minute={15}),  # daily: deprecation-deadline alerts

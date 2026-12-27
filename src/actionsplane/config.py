@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     # (``api_token``) and answers 403 to the read token. Fail-closed: configuring only the
     # read token leaves the write paths unreachable rather than open.
     api_read_token: str | None = Field(default=None, repr=False)
+    # Tokenless "open mode" (no env or DB tokens → anonymous viewer) is a local-dev convenience.
+    # Once a GitHub App is configured the read model can hold *private* workflow YAML and diffs,
+    # so open mode is refused unless explicitly opted into (review 2026-11, P1 #22).
+    allow_open_mode: bool = False
 
     # --- offline mode (no GitHub App; pull a fixed list of public repos on demand) ---
     # Comma-separated `owner/repo` or repo URLs. When set, the system runs read-only over the
