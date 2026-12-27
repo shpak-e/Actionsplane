@@ -23,9 +23,9 @@ import type { Campaign, CampaignTarget } from "../types";
 
 /** Map a campaign/target status onto an existing badge palette class. */
 function statusClass(status: string): string {
-  if (status === "applied" || status === "dry-run-ok" || status === "pr-opened") return "ok";
+  if (["applied", "dry-run-ok", "pr-opened", "pr-merged"].includes(status)) return "ok";
   if (status === "error" || status === "failed") return "fail";
-  if (status === "pending" || status === "dry-run") return "neutral";
+  if (["pending", "dry-run", "pr-closed"].includes(status)) return "neutral";
   return "running";
 }
 
@@ -34,6 +34,8 @@ const STATUS_LABEL: Record<string, string> = {
   "dry-run-ok": "Ready",
   "dry-run": "Previewing",
   "pr-opened": "PR opened",
+  "pr-merged": "PR merged",
+  "pr-closed": "PR closed",
   applied: "Applied",
   pending: "Pending",
   error: "Error",
@@ -180,6 +182,7 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
   const targets = data?.targets ?? [];
   const ready = targets.filter((t) => t.status === "dry-run-ok" && t.diff_preview && !t.pr_url);
   const opened = targets.filter((t) => t.pr_url);
+  const merged = targets.filter((t) => t.status === "pr-merged");
 
   return (
     <section className="drift-page">
@@ -231,6 +234,7 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
           <div className="campaign-detail-bar">
             <span className="muted">
               {ready.length} ready · {opened.length} PR{opened.length === 1 ? "" : "s"} opened
+              {merged.length > 0 && ` · ${merged.length} merged`}
             </span>
             {ready.length > 0 && (
               <button
