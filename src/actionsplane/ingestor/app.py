@@ -68,13 +68,21 @@ async def webhook(
 ) -> dict[str, str]:
     settings = get_settings()
 
-    # Body-size cap before reading: trust Content-Length, then verify after read.
+    # Body-size cap, enforced *while* reading: reject early on an oversized Content-Length, then
+    # count the stream itself. ``request.body()`` buffers without limit, so a chunked request with
+    # no Content-Length could stream gigabytes into memory before the (unauthenticated) size and
+    # HMAC checks ever ran (review 2026-11, P0 #4).
     cl = request.headers.get("content-length")
     if cl is not None and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
         raise HTTPException(status_code=413, detail="webhook body too large")
-    body = await request.body()
-    if len(body) > MAX_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="webhook body too large")
+    chunks: list[bytes] = []
+    received = 0
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="webhook body too large")
+        chunks.append(chunk)
+    body = b"".join(chunks)
 
     if not settings.github_webhook_secret:
         # Fail closed: never accept unsigned events in any environment.

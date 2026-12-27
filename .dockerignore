@@ -1,0 +1,49 @@
+# Build context for every image is the repo root (compose `context: ..`, release.yml `context: .`).
+# Two jobs: keep secrets out of the context entirely (a COPY of a directory, or a future `COPY . .`,
+# must never be able to bake the GitHub App key or .env into a published layer), and keep the
+# context small so builds don't upload node_modules / venvs to the daemon.
+#
+# What the Dockerfiles DO copy, so must stay: pyproject.toml, uv.lock, README.md (pyproject's
+# `readme`), src/, alembic.ini, migrations/, frontend/ (sources + package*.json), and
+# deploy/docker/nginx.conf.
+
+# --- secrets ---
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+
+# --- VCS / tooling metadata ---
+.git
+.github
+.claude
+**/.DS_Store
+
+# --- local environments + dependency trees (rebuilt inside the image from the lockfiles) ---
+.venv
+.venv-*
+**/node_modules
+
+# --- build output + caches ---
+frontend/dist
+**/*.tsbuildinfo
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+pytest-cache-files-*
+.ruff_cache
+.hypothesis
+.mypy_cache
+**/*.log
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+
+# --- not needed at runtime ---
+tests/
+docs/
+scripts/
+README.html
+plan.html
+plan.md
+ROADMAP.md

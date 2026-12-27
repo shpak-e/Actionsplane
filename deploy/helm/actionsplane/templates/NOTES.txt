@@ -1,7 +1,8 @@
 ActionsPlane {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}".
 
 Components: api, ingestor, worker, frontend{{ if .Values.postgres.enabled }} + postgres{{ end }}{{ if .Values.redis.enabled }} + redis{{ end }}.
-The Alembic migration ran as a pre-install/pre-upgrade hook.
+The Alembic migration runs as a post-install/pre-upgrade hook (on a first install the app pods
+start a few seconds before the schema exists; requests in that window fail and are retried).
 
 {{- if .Values.ingress.enabled }}
 UI / API:   http://{{ .Values.ingress.host }}/

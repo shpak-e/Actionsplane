@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useHasOperateToken } from "../lib/auth";
+import { promptForToken } from "../lib/auth";
+import { useWriteGate } from "../hooks/useWriteGate";
 import { EmptyState, ErrorBanner, IconCheck, IconRepo, IconX, TableSkeleton } from "./ui";
 import type { Repo } from "../types";
 
 export function ReposTab() {
   const qc = useQueryClient();
-  const hasToken = useHasOperateToken();
+  const gate = useWriteGate("operate");
   const [spec, setSpec] = useState("");
 
   const { data: repos = [], isLoading, isError, error } = useQuery({
@@ -53,7 +54,7 @@ export function ReposTab() {
         </div>
       </div>
 
-      {hasToken ? (
+      {gate.ok ? (
         <form
           className="repo-add"
           onSubmit={(e) => {
@@ -75,7 +76,16 @@ export function ReposTab() {
         </form>
       ) : (
         <div className="error-banner" style={{ marginBottom: 16 }}>
-          Set an operate token (key icon, top-right) to add or remove repositories.
+          {gate.needsToken ? (
+            <>
+              <button className="link-cell" onClick={promptForToken}>
+                {gate.reason}
+              </button>{" "}
+              Adding or removing repositories needs an operator token.
+            </>
+          ) : (
+            gate.reason
+          )}
         </div>
       )}
 
@@ -124,7 +134,7 @@ export function ReposTab() {
                     )}
                   </td>
                   <td className="actions">
-                    {hasToken &&
+                    {gate.ok &&
                       (r.watched ? (
                         <button
                           className="btn sm"

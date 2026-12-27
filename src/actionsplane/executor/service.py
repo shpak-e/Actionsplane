@@ -32,6 +32,7 @@ _PARAM_OPS = {
     "swap-runs-on",
     "bump-action-version",
     "add-concurrency",
+    "inject-step",
     "sync-template",
 }
 _DRY_RUN_SUPPORTED = {_PIN_OP} | _PARAM_OPS

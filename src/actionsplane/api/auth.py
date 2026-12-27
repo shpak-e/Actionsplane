@@ -9,7 +9,9 @@ Every ``/api/v1`` request resolves to an :class:`Identity` — an audit-log ``ac
    role is used. Admins mint/revoke these from the Access UI; only the hash is stored.
 
 When *no* credential is configured anywhere (no env tokens, no DB tokens) the API is open for
-local dev — but as a **viewer**, so reads work and every write still fails closed. Roles gate the
+local dev — but as a **viewer**, so reads work and every write still fails closed. Open mode is
+refused once a GitHub App is configured (private-repo data) unless ``ACTIONSPLANE_ALLOW_OPEN_MODE``
+is set. Roles gate the
 endpoints: reads need any identity, writes need ≥ operator, and token administration needs admin.
 
 The pure env-only helpers (``classify_actor``/``token_ok``) are retained for callers/tests that
@@ -27,7 +29,7 @@ from fastapi import Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from actionsplane.config import get_settings
-from actionsplane.db.base import get_session
+from actionsplane.db.base import get_session, get_sessionmaker
 from actionsplane.db.repository import count_api_tokens, get_api_token_by_hash
 
 ACTOR_OPERATE = "operate"
@@ -52,11 +54,17 @@ class Identity:
 # --- token helpers -------------------------------------------------------------------------------
 
 
+def _const_eq(expected: str, presented: str) -> bool:
+    """Constant-time string compare over bytes. ``compare_digest(str, str)`` raises TypeError on
+    non-ASCII input, and headers arrive latin-1 decoded — a ``Bearer ÿ`` would be a 500."""
+    return hmac.compare_digest(expected.encode(), presented.encode("utf-8", "surrogateescape"))
+
+
 def _bearer_matches(expected: str, header: str | None) -> bool:
     """Constant-time compare of a configured token against a ``Bearer <token>`` header."""
     if not header or not header.startswith("Bearer "):
         return False
-    return hmac.compare_digest(expected, header.removeprefix("Bearer "))
+    return _const_eq(expected, header.removeprefix("Bearer "))
 
 
 def _bearer(header: str | None) -> str | None:
@@ -107,16 +115,12 @@ async def resolve_identity(session: AsyncSession, authorization: str | None) -> 
     presented = _bearer(authorization)
 
     # 1. Legacy env tokens (constant-time), highest precedence — no DB touch on the common path.
-    if (
-        settings.api_token
-        and presented is not None
-        and hmac.compare_digest(settings.api_token, presented)
-    ):
+    if settings.api_token and presented is not None and _const_eq(settings.api_token, presented):
         return Identity(ACTOR_OPERATE, ROLE_ADMIN)
     if (
         settings.api_read_token
         and presented is not None
-        and hmac.compare_digest(settings.api_read_token, presented)
+        and _const_eq(settings.api_read_token, presented)
     ):
         return Identity(ACTOR_READ, ROLE_VIEWER)
 
@@ -130,12 +134,29 @@ async def resolve_identity(session: AsyncSession, authorization: str | None) -> 
     #    writes still fail closed (viewer < operator). A configured API with a bad/absent token
     #    lands here and returns None → 401.
     if (
-        not settings.api_token
+        open_mode_permitted()
+        and not settings.api_token
         and not settings.api_read_token
         and await count_api_tokens(session) == 0
     ):
         return Identity(ACTOR_OPEN, ROLE_VIEWER)
     return None
+
+
+async def auth_configured(session: AsyncSession) -> bool:
+    """True when the API is not tokenless: an env token or at least one named DB token exists.
+    Fleet-wide GitHub writes demand this on top of the role gate (defence in depth) — and it is
+    satisfied by named DB tokens, so an RBAC-only deployment can apply campaigns (P1 #16)."""
+    settings = get_settings()
+    return bool(settings.api_token) or await count_api_tokens(session) > 0
+
+
+def open_mode_permitted() -> bool:
+    """Whether tokenless open mode may apply at all. With a GitHub App configured the read model
+    can hold private-repo workflow YAML, diffs and commit messages, so anonymous reads need an
+    explicit opt-in (``ACTIONSPLANE_ALLOW_OPEN_MODE``) — otherwise the API demands a token."""
+    settings = get_settings()
+    return settings.allow_open_mode or not settings.github_app_id
 
 
 # --- FastAPI dependencies ------------------------------------------------------------------------
@@ -149,6 +170,18 @@ async def require_identity(
     identity = await resolve_identity(session, authorization)
     if identity is None:
         raise HTTPException(status_code=401, detail="missing or invalid API token")
+    return identity
+
+
+async def resolve_identity_detached(authorization: str | None) -> Identity | None:
+    """Resolve an identity on a short-lived session of its own, released before returning.
+
+    For long-lived responses (the SSE stream): FastAPI closes a request's ``get_session`` only
+    after the response finishes, so resolving through it would pin a pooled connection — inside
+    an idle transaction — for as long as a dashboard tab stays open (review 2026-11, P0 #3)."""
+    async with get_sessionmaker()() as session:
+        identity = await resolve_identity(session, authorization)
+        await session.rollback()
     return identity
 
 

@@ -1,8 +1,8 @@
 # Pinned tool versions so CI and laptop match. `mise install` to provision.
 [tools]
 python = "3.12"
-uv = "0.5"
-ruff = "0.8"
+uv = "0.11.7"  # lock format revision 3 needs a modern uv; matches CI + images
+ruff = "0.15"  # match the dev extra's locked ruff
 
 [env]
 # Local dev defaults; override in .mise.local.toml (gitignored).

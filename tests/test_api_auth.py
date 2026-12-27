@@ -35,9 +35,11 @@ def _jsonb_as_json_on_sqlite(element, compiler, **kw):
 
 
 class _Settings:
-    def __init__(self, api_token=None, api_read_token=None):
+    def __init__(self, api_token=None, api_read_token=None, *, app_id=None, allow_open=False):
         self.api_token = api_token
         self.api_read_token = api_read_token
+        self.github_app_id = app_id
+        self.allow_open_mode = allow_open
 
 
 @pytest.fixture
@@ -239,3 +241,40 @@ def test_create_token_rejects_bad_role(client, monkeypatch):
         json={"name": "x", "role": "superuser"},
     )
     assert resp.status_code == 422
+
+
+# --- review 2026-11: open-mode guard, last-admin guard, non-ASCII bearer -------------------------
+
+
+async def test_open_mode_refused_once_a_github_app_is_configured(session, monkeypatch):
+    # A configured App means the read model can hold private-repo YAML — no anonymous reads.
+    monkeypatch.setattr(auth_mod, "get_settings", lambda: _Settings(app_id=123))
+    assert await resolve_identity(session, None) is None
+    # ...unless explicitly opted into.
+    monkeypatch.setattr(auth_mod, "get_settings", lambda: _Settings(app_id=123, allow_open=True))
+    assert (await resolve_identity(session, None)).role == ROLE_VIEWER
+
+
+async def test_non_ascii_bearer_is_rejected_not_a_500(session, monkeypatch):
+    monkeypatch.setattr(auth_mod, "get_settings", lambda: _Settings("op", "ro"))
+    assert await resolve_identity(session, "Bearer ÿ") is None
+
+
+def test_last_admin_db_token_cannot_be_revoked(client, monkeypatch):
+    # Bootstrap with the env admin token, mint a DB admin, then drop the env token: the DB admin
+    # is now the only way in and must not be able to revoke itself.
+    settings = _Settings("op-tok", None)
+    monkeypatch.setattr(auth_mod, "get_settings", lambda: settings)
+    from actionsplane.api import app as app_mod
+
+    monkeypatch.setattr(app_mod, "get_settings", lambda: settings)
+    created = client.post(
+        "/api/v1/access/tokens",
+        headers={"Authorization": "Bearer op-tok"},
+        json={"name": "root", "role": "admin"},
+    ).json()
+    settings.api_token = None
+    me = {"Authorization": f"Bearer {created['secret']}"}
+    resp = client.delete(f"/api/v1/access/tokens/{created['token']['id']}", headers=me)
+    assert resp.status_code == 409
+    assert client.get("/api/v1/access/me", headers=me).status_code == 200  # still in force

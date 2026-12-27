@@ -1,12 +1,19 @@
 # Prebuilt-image stack — pulls the four component images from GHCR instead of building from source,
 # and (optionally) auto-updates them when a new `:edge` is published.
 #
+#   # 0. credentials — the stack refuses to start without them (no baked-in defaults):
+#   cp .env.example .env    # set POSTGRES_PASSWORD + REDIS_PASSWORD (URL-safe: `openssl rand -hex 24`)
 #   # 1. get the images (public packages need no login; private ones do):
 #   #    echo $GHCR_PAT | docker login ghcr.io -u <you> --password-stdin
-#   docker compose -f deploy/docker-compose.ghcr.yml pull
-#   docker compose -f deploy/docker-compose.ghcr.yml up -d
+#   docker compose --env-file .env -f deploy/docker-compose.ghcr.yml pull
+#   docker compose --env-file .env -f deploy/docker-compose.ghcr.yml up -d
 #
 #   open http://localhost:3001        # dashboard
+#
+# All published ports bind to 127.0.0.1. The dashboard's nginx proxies /api to the API, so a
+# 0.0.0.0 :3001 would re-expose the deliberately loopback-only API to the LAN. Set
+# ACTIONSPLANE_BIND=0.0.0.0 to publish the dashboard wider on purpose (configure an operate token
+# first), or put a TLS reverse proxy in front.
 #
 # Pin a version with ACTIONSPLANE_TAG (defaults to `edge`, the rolling build of master):
 #   ACTIONSPLANE_TAG=0.1.0 docker compose -f deploy/docker-compose.ghcr.yml up -d
@@ -15,12 +22,15 @@
 # It only touches services labelled `com.centurylinklabs.watchtower.enable=true` (below). Disable
 # it with `--scale watchtower=0` if you'd rather update by hand (`pull && up -d`).
 #
-# GitHub App / offline env vars are the same as docker-compose.full.yml — set them in a .env file
-# next to this one (`--env-file`) or export them before `up`.
+# GitHub App / offline env vars are the same as docker-compose.full.yml — set them in the .env
+# passed with `--env-file` (compose run from the root reads only deploy/.env without it) or export
+# them before `up`.
 
 x-app-env: &app-env
-  ACTIONSPLANE_DATABASE_URL: postgresql+asyncpg://actionsplane:actionsplane@postgres:5432/actionsplane
-  ACTIONSPLANE_REDIS_URL: redis://:${REDIS_PASSWORD:-actionsplane}@redis:6379/0
+  # Passwords are interpolated into URLs — keep them URL-safe (hex/alnum). `:?` fails fast rather
+  # than booting a long-running stack on a guessable default.
+  ACTIONSPLANE_DATABASE_URL: postgresql+asyncpg://actionsplane:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/actionsplane
+  ACTIONSPLANE_REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379/0
 
 x-watch: &watch
   labels:
@@ -31,7 +41,9 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: actionsplane
-      POSTGRES_PASSWORD: actionsplane
+      # Applied only when the pgdata volume is first initialised — on an existing volume keep the
+      # old value (the previous default was `actionsplane`) or ALTER USER first.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: actionsplane
     ports:
       - "127.0.0.1:5432:5432"
@@ -45,9 +57,9 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-actionsplane}"]
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"]
     environment:
-      REDISCLI_AUTH: ${REDIS_PASSWORD:-actionsplane}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -75,7 +87,7 @@ services:
     # a migration would start against an un-upgraded DB. Running `alembic upgrade head` here (a single
     # api replica in this stack → no concurrent-migration race) closes that gap: the command is part
     # of the container config, which Watchtower preserves across recreation. Idempotent (a no-op when
-    # already at head). k8s does NOT use this — Helm runs the migration as a pre-upgrade hook.
+    # already at head). k8s does NOT use this — Helm runs the migration as a post-install/pre-upgrade hook.
     command:
       - sh
       - -c
@@ -127,8 +139,9 @@ services:
     image: ghcr.io/shpak-e/actionsplane-frontend:${ACTIONSPLANE_TAG:-edge}
     restart: unless-stopped
     <<: *watch
+    # Container port 8080 (unprivileged nginx). Loopback by default — see the header.
     ports:
-      - "3001:80"
+      - "${ACTIONSPLANE_BIND:-127.0.0.1}:3001:8080"
     depends_on:
       - api
 

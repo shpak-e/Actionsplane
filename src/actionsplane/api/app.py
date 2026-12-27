@@ -16,7 +16,7 @@ from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +24,8 @@ from sse_starlette.sse import EventSourceResponse
 
 from actionsplane import __version__
 from actionsplane.api.auth import (
+    ACTOR_OPEN,
+    ROLE_ADMIN,
     ROLES,
     Identity,
     generate_token,
@@ -31,6 +33,7 @@ from actionsplane.api.auth import (
     require_configured_operate,
     require_identity,
     require_token,
+    resolve_identity_detached,
 )
 from actionsplane.api.schemas import (
     AdvisoryReportOut,
@@ -40,6 +43,7 @@ from actionsplane.api.schemas import (
     AuditLogEntryOut,
     BindingCreate,
     BindingOut,
+    BranchProtectionOut,
     CampaignCreate,
     CampaignOut,
     CampaignRepoProgress,
@@ -47,6 +51,7 @@ from actionsplane.api.schemas import (
     CampaignTargetOut,
     CampaignVerification,
     CostSuggestionOut,
+    DirectPushOut,
     DriftDetailOut,
     FindingOut,
     FindingsPage,
@@ -69,16 +74,23 @@ from actionsplane.api.schemas import (
     RequireCheckIn,
     RequireCheckOut,
     RunOut,
+    RuntimeReportOut,
     SarifIngestIn,
     SarifIngestOut,
     ScorecardOut,
     SimulationReportOut,
+    SseTicketOut,
     TemplateCreate,
     TemplateOut,
     WorkflowOut,
 )
 from actionsplane.audit.advisory_watch import scan_fleet as advisory_scan_fleet
 from actionsplane.audit.deprecation_radar import scan_fleet
+from actionsplane.audit.runtime_scan import (
+    DEFAULT_MAX_ACTIONS,
+    MAX_ACTIONS_CAP,
+    scan_fleet_runtimes,
+)
 from actionsplane.audit.sarif_ingest_service import ingest_sarif
 from actionsplane.audit.sarif_service import upload_sarif_for_repo
 from actionsplane.audit.scorecard import build_scorecard
@@ -89,6 +101,7 @@ from actionsplane.db.repository import (
     campaign_target_counts,
     campaign_verification,
     campaign_verification_counts,
+    count_api_tokens,
     count_open_findings,
     count_open_findings_grouped,
     create_api_token,
@@ -97,6 +110,7 @@ from actionsplane.db.repository import (
     create_notification_channel,
     delete_api_token,
     fleet_cost_records,
+    get_api_token,
     get_campaign,
     get_notification_channel,
     get_repo,
@@ -127,12 +141,19 @@ from actionsplane.db.repository import (
 )
 from actionsplane.drift.binding_service import drift_detail
 from actionsplane.events import subscribe
-from actionsplane.events.bus import SubscriberLimit
+from actionsplane.events.bus import SubscriberLimit, at_capacity
+from actionsplane.events.tickets import TICKET_TTL_SECONDS, mint_ticket, redeem_ticket
 from actionsplane.executor.actions import rerun_run
 from actionsplane.executor.campaigns import apply_campaign, run_dry_run
 from actionsplane.executor.operations import OPERATION_FINDING_TYPES, OPERATIONS
 from actionsplane.github.client import GitHubClient
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
+from actionsplane.governance.posture import (
+    DEFAULT_COMMIT_SAMPLE,
+    MAX_COMMIT_SAMPLE,
+    branch_protection_fleet,
+    direct_push_fleet,
+)
 from actionsplane.governance.service import require_check_fleet
 from actionsplane.metrics import summarize_runs
 from actionsplane.metrics.compute import percentile
@@ -341,6 +362,13 @@ async def get_jobs(
     ]
 
 
+def _data_mode(settings) -> str:
+    """One-word summary of where fleet data comes from — see :class:`ModeOut`."""
+    if settings.offline_mode:
+        return "offline"
+    return "app" if settings.github_app_id else "seeded"
+
+
 @router.get("/mode", response_model=ModeOut)
 async def get_mode() -> ModeOut:
     """Tell the UI whether to show live (SSE) updates or the offline Sync button."""
@@ -349,6 +377,8 @@ async def get_mode() -> ModeOut:
     return ModeOut(
         offline=settings.offline_mode,
         live=not settings.offline_mode,
+        mode=_data_mode(settings),
+        bulk_edits_enabled=settings.bulk_edits_enabled,
         repos=settings.offline_repo_list,
         synced_at=ls["at"],
     )
@@ -371,7 +401,14 @@ async def offline_sync_endpoint(
         detail={"repos": ls["repos"], "runs": ls["runs"], "findings": ls["findings"]},
     )
     await session.commit()
-    return ModeOut(offline=True, live=False, repos=settings.offline_repo_list, synced_at=ls["at"])
+    return ModeOut(
+        offline=True,
+        live=False,
+        mode=_data_mode(settings),
+        bulk_edits_enabled=settings.bulk_edits_enabled,
+        repos=settings.offline_repo_list,
+        synced_at=ls["at"],
+    )
 
 
 @router.post("/runs/{run_id}/rerun")
@@ -764,6 +801,93 @@ async def require_check_endpoint(
     return RequireCheckOut(check=body.check, results=results)
 
 
+def _parse_id_list(raw: str | None) -> list[int] | None:
+    """Parse a ``?repo_ids=1,2,3`` filter. None/blank means "the whole watched fleet"; a value
+    that parses to nothing raises rather than silently widening the scan to every repo."""
+    if raw is None or not raw.strip():
+        return None
+    ids: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            ids.append(int(part))
+        except ValueError as exc:
+            raise HTTPException(422, f"repo_ids must be integers (got {part!r})") from exc
+    if not ids:
+        raise HTTPException(422, "repo_ids was empty")
+    ids = list(dict.fromkeys(ids))  # a repeated id must not buy repeated GitHub calls
+    if len(ids) > _MAX_REPO_IDS:
+        raise HTTPException(422, f"at most {_MAX_REPO_IDS} repo_ids per request")
+    return ids
+
+
+_MAX_REPO_IDS = 500
+
+# Short single-flight cache for the branch-protection rollup: it stays viewer-readable, so repeat
+# loads (every tab open, every viewer) must not each re-spend ~3 GitHub calls per repo from the
+# installation's shared rate budget that webhooks and sweeps depend on (P1 #8).
+_POSTURE_TTL_SECONDS = 300
+_posture_cache: dict[tuple[int, ...] | None, tuple[float, BranchProtectionOut]] = {}
+_posture_lock = asyncio.Lock()
+
+
+@router.get("/governance/branch-protection", response_model=BranchProtectionOut)
+async def branch_protection_endpoint(
+    repo_ids: str | None = Query(None, description="Comma-separated repo ids; default all watched"),
+    session: AsyncSession = Depends(get_session),
+) -> BranchProtectionOut:
+    """Effective default-branch protection across the fleet (W7 read half).
+
+    Read-only, and reports the *effective* rules — repo rulesets, inherited org rulesets, and
+    legacy branch protection — so "we require PRs everywhere" can be checked instead of assumed.
+    Per-repo failures are rows with ``status: error``, never a failed request.
+    """
+    ids = _parse_id_list(repo_ids)
+    key = tuple(sorted(ids)) if ids else None
+    async with _posture_lock:
+        hit = _posture_cache.get(key)
+        if hit is not None and time.monotonic() - hit[0] < _POSTURE_TTL_SECONDS:
+            return hit[1]
+        try:
+            report = await branch_protection_fleet(session, repo_ids=ids)
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        out = BranchProtectionOut(**report)
+        if len(_posture_cache) >= 64:  # bounded: drop the oldest entry
+            _posture_cache.pop(min(_posture_cache, key=lambda k: _posture_cache[k][0]))
+        _posture_cache[key] = (time.monotonic(), out)
+        return out
+
+
+@router.get("/governance/direct-pushes", response_model=DirectPushOut)
+async def direct_pushes_endpoint(
+    repo_ids: str | None = Query(None, description="Comma-separated repo ids; default all watched"),
+    sample: int = Query(
+        DEFAULT_COMMIT_SAMPLE, ge=1, le=MAX_COMMIT_SAMPLE, description="Commits sampled per repo"
+    ),
+    session: AsyncSession = Depends(get_session),
+    actor: str = Depends(require_configured_operate),
+) -> DirectPushOut:
+    """Commits that reached a default branch without a pull request (W7 — the differentiated slice).
+
+    Operator-gated: one request costs ``repos * (1 + sample)`` GitHub calls from the installation's
+    shared rate budget, so it must not be anonymously triggerable in open mode (P1 #8).
+
+    Branch protection describes intent; this samples what actually landed, using GitHub's own
+    commit→PR association (correct for merge, squash and rebase alike). Bounded by ``sample``
+    commits per repo — the response reports how many it looked at, so the count is never mistaken
+    for a full history audit.
+    """
+    ids = _parse_id_list(repo_ids)
+    try:
+        report = await direct_push_fleet(session, repo_ids=ids, sample=sample)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return DirectPushOut(**report)
+
+
 @router.get("/deprecations/radar", response_model=RadarReportOut)
 async def deprecation_radar_endpoint(
     session: AsyncSession = Depends(get_session),
@@ -772,6 +896,33 @@ async def deprecation_radar_endpoint(
     overdue/urgent first. Read-only — matches the curated feed against stored workflow facts."""
     report = await scan_fleet(session, as_of=date.today())
     return RadarReportOut(**asdict(report))
+
+
+@router.get("/deprecations/runtimes", response_model=RuntimeReportOut)
+async def runtime_scan_endpoint(
+    max_actions: int = Query(
+        DEFAULT_MAX_ACTIONS,
+        ge=1,
+        le=MAX_ACTIONS_CAP,
+        description="Cap on distinct actions inspected",
+    ),
+    session: AsyncSession = Depends(get_session),
+    actor: str = Depends(require_configured_operate),
+) -> RuntimeReportOut:
+    """Transitive action-runtime scan (N4): which *consumed actions* still run on a dead Node
+    runtime — including ones reached only through a composite action.
+
+    Unlike the rest of the radar this reads the consumed actions' own ``action.yml`` from GitHub,
+    so it is on-demand and bounded: the response reports both how many distinct actions exist and
+    how many were inspected, so a truncated scan can't read as a clean bill of health.
+
+    Operator-gated, like direct-pushes: each inspected action costs up to two GitHub reads (P1 #8).
+    """
+    try:
+        report = await scan_fleet_runtimes(session, as_of=date.today(), max_actions=max_actions)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return RuntimeReportOut(**asdict(report))
 
 
 @router.get("/advisories/watch", response_model=AdvisoryReportOut)
@@ -850,7 +1001,22 @@ async def delete_token_endpoint(
     session: AsyncSession = Depends(get_session),
     actor: str = Depends(require_admin),
 ) -> dict:
-    """Revoke a token by id (admin only)."""
+    """Revoke a token by id (admin only).
+
+    Refuses to revoke the last admin DB token when no env admin token exists: that would leave
+    nobody able to administer tokens — and with zero DB tokens left, silently drop the API back
+    into tokenless open mode (review 2026-11, P1 #22)."""
+    token = await get_api_token(session, token_id)
+    if token is None:
+        raise HTTPException(404, "token not found")
+    if (
+        token.role == ROLE_ADMIN
+        and not get_settings().api_token
+        and await count_api_tokens(session, role=ROLE_ADMIN) <= 1
+    ):
+        raise HTTPException(
+            409, "refusing to revoke the last admin token — mint another admin token first"
+        )
     if not await delete_api_token(session, token_id):
         raise HTTPException(404, "token not found")
     await record_write_audit(
@@ -1130,6 +1296,7 @@ async def verify_campaign_endpoint(
         raise HTTPException(404, "campaign not found")
 
     targets = await list_targets(session, campaign_id=campaign.id)
+    await session.commit()  # don't hold the request transaction idle across the re-audits (#20)
     audited, errors = 0, []
     try:
         jwt = app_jwt()
@@ -1148,6 +1315,7 @@ async def verify_campaign_endpoint(
                     repo = await get_repo(s, target.repo_id)
                     if repo is None:
                         continue
+                    await s.commit()  # end the read txn before audit_repo's GitHub fetch phase
                     gh = await client_for_installation(
                         repo.installation_id, http=http, jwt=jwt, token_cache=cache
                     )
@@ -1324,30 +1492,65 @@ async def get_audit_log(
     return [AuditLogEntryOut.model_validate(r, from_attributes=True) for r in rows]
 
 
-@router.get("/events/stream")
-async def events_stream(request: Request) -> EventSourceResponse:
+@router.post("/events/ticket", response_model=SseTicketOut)
+async def events_ticket(identity: Identity = Depends(require_identity)) -> SseTicketOut:
+    """Mint a single-use ticket for opening the SSE stream (review 2026-11, P0 #2).
+
+    ``EventSource`` can't send ``Authorization``, so the UI trades its bearer token for a
+    short-lived ticket here and opens ``/events/stream?ticket=…``. In tokenless open mode there is
+    nothing to prove, so ``ticket`` is null and the stream is opened without one."""
+    if identity.actor == ACTOR_OPEN:
+        return SseTicketOut(ticket=None, expires_in=0)
+    return SseTicketOut(ticket=await mint_ticket(identity), expires_in=TICKET_TTL_SECONDS)
+
+
+# Registered on the app, not the token-gated router: the stream authenticates itself (ticket, or a
+# bearer header for non-browser clients) on a *detached* DB session, because the router-level
+# dependency's request session would stay checked out until the stream closes (P0 #3).
+@app.get("/api/v1/events/stream")
+async def events_stream(
+    request: Request,
+    ticket: str | None = Query(default=None, max_length=128),
+    authorization: str | None = Header(default=None),
+) -> EventSourceResponse:
     """Server-Sent Events: live run/job updates for the dashboard (plan §5.1).
 
     Disconnect-safe: the bus subscription is explicitly ``aclose()``'d in a ``finally`` so a
     closed browser tab can't strand a Redis connection. ``ping`` makes sse-starlette emit a
     keep-alive comment on idle channels — that send is what trips the disconnect detection (and
     cancels this generator) when the client is gone but no event has arrived to notice it.
+
+    The generator's *first* yield is a ``ready`` event, sent before waiting on the bus. Response
+    headers aren't flushed until something is written, so without it an idle fleet held the stream
+    silent until the first ping — and the browser's ``EventSource.onopen`` (which is what turns the
+    topbar green) didn't fire for up to ``ping`` seconds. A perfectly healthy install therefore
+    showed a "Reconnect" button on every page load. The client ignores unknown event names, so this
+    only serves to open the stream.
     """
+    if ticket:
+        identity = await redeem_ticket(ticket)
+    else:
+        identity = await resolve_identity_detached(authorization)
+    if identity is None:
+        raise HTTPException(status_code=401, detail="missing, invalid or spent stream ticket")
+    if at_capacity():
+        raise HTTPException(status_code=503, detail="live-update stream is at capacity")
+    return EventSourceResponse(_event_generator(request), ping=15)
 
-    async def event_generator():
-        stream = subscribe()
-        try:
-            async for envelope in stream:
-                if await request.is_disconnected():
-                    break
-                yield {"event": "update", "data": envelope}
-        except SubscriberLimit:
-            # Cap reached (the generator raises on first pull) — refuse this stream cleanly.
-            log.warning("SSE subscriber cap reached; refusing new stream")
-        finally:
-            await stream.aclose()
 
-    return EventSourceResponse(event_generator(), ping=15)
+async def _event_generator(request: Request):
+    stream = subscribe()
+    try:
+        yield {"event": "ready", "data": "ok"}
+        async for envelope in stream:
+            if await request.is_disconnected():
+                break
+            yield {"event": "update", "data": envelope}
+    except SubscriberLimit:
+        # Lost a race for the last slot after the pre-check — end this stream cleanly.
+        log.warning("SSE subscriber cap reached; refusing new stream")
+    finally:
+        await stream.aclose()
 
 
 app.include_router(router)

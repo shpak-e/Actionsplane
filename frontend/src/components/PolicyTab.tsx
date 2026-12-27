@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { api } from "../api";
+import { BranchProtectionPanel } from "./BranchProtectionPanel";
 import { CampaignButton } from "./CampaignButton";
 import { RequireCheckPanel } from "./RequireCheckPanel";
 import { EmptyState, ErrorBanner, IconCheck, IconShield } from "./ui";
@@ -205,6 +206,9 @@ export function PolicyTab() {
           )}
         </>
       )}
+
+      <div className="policy-divider" />
+      <BranchProtectionPanel />
 
       <div className="policy-divider" />
       <RequireCheckPanel />

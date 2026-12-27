@@ -12,6 +12,7 @@ injected as a callable so the rewrite itself is pure and unit-testable without n
 
 from __future__ import annotations
 
+import copy
 import difflib
 import io
 from collections.abc import Callable
@@ -244,6 +245,111 @@ def add_concurrency(
     )
 
 
+def _step_identity(step) -> tuple[str, str] | None:
+    """A stable identity for "is this step already here?".
+
+    Prefer the action (``owner/repo`` + subpath, ref deliberately ignored so a version bump doesn't
+    read as a *different* step and get injected twice); fall back to the step name for ``run:``
+    steps. Returns None when a step is neither identifiable nor comparable.
+    """
+    if not hasattr(step, "get"):
+        return None
+    uses = step.get("uses")
+    if isinstance(uses, str) and uses.strip():
+        u = classify(uses)
+        if u.owner and u.repo:
+            sub = f"/{u.subpath}" if u.subpath else ""
+            return ("uses", f"{u.owner}/{u.repo}{sub}".lower())
+        return ("uses", uses.strip().lower())  # local (./path) or docker:// action
+    name = step.get("name")
+    if isinstance(name, str) and name.strip():
+        return ("name", name.strip().lower())
+    return None
+
+
+def validate_inject_step(spec: object) -> None:
+    """Reject a step ``inject-step`` could not apply idempotently. Raises ``ValueError``.
+
+    A step must do something (``uses`` or ``run``), and must be *identifiable* so a re-run can see
+    it is already there: an action step is identified by its action, a ``run:`` step only by its
+    ``name``. An unnamed ``run:`` step had no identity, so every re-run of the campaign stacked
+    another copy into every job (P1 #13).
+    """
+    if not isinstance(spec, dict) or not spec:
+        raise ValueError("inject-step needs params.step (a step mapping)")
+    uses, run, name = spec.get("uses"), spec.get("run"), spec.get("name")
+    has_uses = isinstance(uses, str) and bool(uses.strip())
+    has_run = isinstance(run, str) and bool(run.strip())
+    if not has_uses and not has_run:
+        raise ValueError("inject-step: the step needs `uses` or `run`")
+    if not has_uses and not (isinstance(name, str) and name.strip()):
+        raise ValueError("inject-step: a `run:` step needs a `name` so re-runs stay idempotent")
+
+
+def inject_step(
+    text: str, resolver: ShaResolver | None = None, *, params: dict | None = None
+) -> EditResult:
+    """Insert a step into a workflow's jobs (W3, the fourth edit op).
+
+    This is the generic "every job must do X" lever — prepend a runner-hardening or egress-audit
+    action, append a compliance/attestation step — which the other three ops can't express because
+    they only *rewrite* things that are already there.
+
+    ``params``:
+
+    * ``step``      — the step mapping to insert, e.g.
+      ``{"name": "Harden runner", "uses": "step-security/harden-runner@v2", "with": {...}}``.
+      Absent → no-op; present → validated by :func:`validate_inject_step` (``ValueError``).
+    * ``position``  — ``"first"`` (default) or ``"last"``. Hardening steps must run before anything
+      else in the job, which is why first is the default.
+    * ``jobs``      — optional list of job ids to scope to; default is every job.
+
+    **Idempotent**, which is what makes it safe to re-run across a fleet: a job that already has a
+    step with the same action (any ref) or the same name is skipped, so a second campaign over the
+    same repos produces an empty diff instead of a stack of duplicate steps. Jobs that call a
+    reusable workflow (``uses:`` at job level, no ``steps:``) are skipped — a step cannot be added
+    to them at all.
+    """
+    spec = (params or {}).get("step")
+    if not isinstance(spec, dict) or not spec:
+        return EditResult(new_text=text, changes=[])  # campaign create already 422s this
+    validate_inject_step(spec)
+    position = ((params or {}).get("position") or "first").lower()
+    if position not in ("first", "last"):
+        position = "first"
+    scope = (params or {}).get("jobs")
+    scoped = {str(j) for j in scope} if isinstance(scope, list) and scope else None
+
+    yaml = _rt_yaml()
+    data = yaml.load(io.StringIO(text))
+    changes: list[str] = []
+
+    template = CommentedMap()
+    for k, v in spec.items():
+        template[k] = v
+    identity = _step_identity(template)
+    label = str(spec.get("name") or spec.get("uses") or "step")
+
+    for jid, job in _iter_jobs(data):
+        if scoped is not None and str(jid) not in scoped:
+            continue
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue  # reusable-workflow call or malformed job — nothing to inject into
+        if identity is not None and any(_step_identity(s) == identity for s in steps):
+            continue  # already present — keep the op idempotent
+        # A fresh DEEP copy per job: sharing any node across jobs (including a nested `with:` map)
+        # makes ruamel emit YAML anchors/aliases (`&id001` / `*id001`) instead of the literal step —
+        # valid YAML that Actions accepts, but an unreadable diff, which defeats the trust thesis.
+        block = copy.deepcopy(template)
+        steps.insert(0, block) if position == "first" else steps.append(block)
+        changes.append(f"job `{jid}`: inject step `{label}` ({position})")
+
+    out = io.StringIO()
+    yaml.dump(data, out)
+    return EditResult(new_text=out.getvalue(), changes=changes)
+
+
 def sync_to_template(
     text: str, resolver: ShaResolver | None = None, *, params: dict | None = None
 ) -> EditResult:
@@ -267,6 +373,7 @@ OPERATIONS: dict[str, Callable[..., EditResult]] = {
     "swap-runs-on": swap_runs_on,
     "bump-action-version": bump_action_version,
     "add-concurrency": add_concurrency,
+    "inject-step": inject_step,
     "sync-template": sync_to_template,
 }
 

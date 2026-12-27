@@ -66,6 +66,22 @@ function subscribe(callback: () => void): () => void {
   };
 }
 
+/**
+ * Run `handler` whenever the effective token actually changes — saved/cleared here or in another
+ * tab. De-duplicated against the last seen value, since a `storage` event (or re-saving the same
+ * token) fires without a real change. Used outside React (main.tsx) to drop the query cache so data
+ * fetched under the previous identity never stays on screen.
+ */
+export function onOperateTokenChange(handler: (token: string) => void): () => void {
+  let last = getOperateToken();
+  return subscribe(() => {
+    const next = getOperateToken();
+    if (next === last) return;
+    last = next;
+    handler(next);
+  });
+}
+
 /** Reactive operate token — components re-render when it is saved or cleared. */
 export function useOperateToken(): string {
   return useSyncExternalStore(subscribe, getOperateToken, () => "");

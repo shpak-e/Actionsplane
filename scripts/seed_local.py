@@ -26,12 +26,19 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
 
-from actionsplane.audit.findings import Finding
+from actionsplane.audit.findings import Finding, fingerprint
 from actionsplane.db.base import Base, get_engine, get_sessionmaker
-from actionsplane.db.models import Workflow
+from actionsplane.db.models import (
+    AuditFinding,
+    Campaign,
+    CampaignFinding,
+    CampaignTarget,
+    Workflow,
+)
 from actionsplane.db.repository import (
     create_binding,
     update_binding_drift,
@@ -182,8 +189,27 @@ REPOS = [
 # A demo cross-repo pipeline for the Pipelines tab:
 #   payments-api CI --triggers--> payments-api Deploy --opens-pr--> infra-terraform
 #   web-frontend Release --calls--> infra-terraform Apply (reusable workflow)
-def _rel(name, *, triggers, upstreams=(), reusable=False, dispatch=False, calls=(), emits=()):
-    return {
+def _rel(
+    name,
+    *,
+    triggers,
+    upstreams=(),
+    reusable=False,
+    dispatch=False,
+    calls=(),
+    emits=(),
+    runs_on=(),
+    uses=(),
+    uses_resolved=None,
+):
+    """One workflow's relation descriptor.
+
+    ``runs_on``/``uses`` are the facts the **Deprecation Radar** and **Advisory watch** match
+    against — without them both of those tabs render empty, which is not a fair picture of the
+    product. ``uses_resolved`` maps a SHA-pinned ref to the version it actually is (what the audit
+    persists via ``resolve_sha_versions``), so the demo also shows the radar seeing *through* a pin.
+    """
+    rel = {
         "name": name,
         "triggers": list(triggers),
         "workflow_run_upstreams": list(upstreams),
@@ -192,11 +218,29 @@ def _rel(name, *, triggers, upstreams=(), reusable=False, dispatch=False, calls=
         "dispatch_types": ["deploy"] if dispatch else [],
         "calls": list(calls),
         "emits": list(emits),
+        "runs_on": list(runs_on),
+        "uses": sorted(set(uses)),
     }
+    if uses_resolved:
+        rel["uses_resolved"] = dict(uses_resolved)
+    return rel
 
+
+# A SHA-pinned `actions/upload-artifact@v3`. Pinning is what the security lane pushes you toward,
+# and it used to hide the version from the radar — this is the case the W8 resolution fixed.
+_PINNED_UPLOAD_V3 = "actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808"
 
 RELATIONS = [
-    (5001, ".github/workflows/ci.yml", _rel("CI", triggers=["push", "pull_request"])),
+    (
+        5001,
+        ".github/workflows/ci.yml",
+        _rel(
+            "CI",
+            triggers=["push", "pull_request"],
+            runs_on=["ubuntu-22.04"],  # retirement brownouts start 2026-09-17
+            uses=["actions/checkout@v3", "actions/cache@v2"],
+        ),
+    ),
     (
         5001,
         ".github/workflows/deploy.yml",
@@ -204,6 +248,9 @@ RELATIONS = [
             "Deploy",
             triggers=["workflow_run"],
             upstreams=["CI"],
+            runs_on=["ubuntu-latest"],
+            uses=[_PINNED_UPLOAD_V3, "peter-evans/create-pull-request@v6"],
+            uses_resolved={_PINNED_UPLOAD_V3: "v3.1.3"},
             emits=[
                 {
                     "kind": "opens-pr",
@@ -217,7 +264,12 @@ RELATIONS = [
         5003,
         ".github/workflows/apply.yml",
         _rel(
-            "Apply", triggers=["workflow_call", "repository_dispatch"], reusable=True, dispatch=True
+            "Apply",
+            triggers=["workflow_call", "repository_dispatch"],
+            reusable=True,
+            dispatch=True,
+            runs_on=["ubuntu-latest"],
+            uses=["hashicorp/setup-terraform@v3"],
         ),
     ),
     (
@@ -226,6 +278,8 @@ RELATIONS = [
         _rel(
             "Release",
             triggers=["push"],
+            runs_on=["macos-14"],  # retires 2026-11-02
+            uses=["actions/download-artifact@v3"],
             calls=[{"repo": "demo-org/infra-terraform", "path": ".github/workflows/apply.yml"}],
         ),
     ),
@@ -399,10 +453,131 @@ async def _ensure_sqlite_schema() -> None:
             await conn.run_sync(Base.metadata.create_all)
 
 
+# --- campaigns (the Act half of the product) -----------------------------------------------------
+# Without these the Campaigns tab — and the verified-closed loop that is the product's whole
+# thesis — is empty in the demo, which is exactly the surface a first-time reader most wants to
+# see. Written as finished campaigns (the dry-run + apply path needs GitHub credentials this
+# script doesn't have), so the diffs below are the real shape `pin_workflow_to_sha` produces.
+
+_PIN_DIFF = """--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -6,7 +6,7 @@ jobs:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@v3
++      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v3
+       - run: make test
+"""
+
+_PERMS_DIFF = """--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -2,6 +2,8 @@ name: CI
+ on: [push]
++permissions:
++  contents: read
+ jobs:
+   build:
+"""
+
+# (id, name, operation, status, age_days, [(repo_id, status, pr_number, diff)])
+CAMPAIGNS = [
+    {
+        "id": 9001,
+        "name": "Pin all actions to SHAs",
+        "operation": "pin-shas",
+        "status": "applied",
+        "age_days": 3,
+        "targets": [
+            (5001, "pr-opened", 128, _PIN_DIFF),
+            (5003, "pr-opened", 64, _PIN_DIFF),
+        ],
+        # The verified-closed snapshot: both targeted findings, one of which the merged PR closed.
+        "targeted": [
+            (5001, F.UNPINNED_ACTION, S.HIGH, "actions/checkout@v3", True),
+            (5003, F.UNPINNED_ACTION, S.HIGH, "hashicorp/setup-terraform@v3", False),
+        ],
+    },
+    {
+        "id": 9002,
+        "name": "Set least-privilege permissions",
+        "operation": "set-permissions",
+        "status": "dry-run-ok",
+        "age_days": 0,
+        "targets": [
+            (5002, "dry-run-ok", None, _PERMS_DIFF),
+            (5001, "dry-run-ok", None, _PERMS_DIFF),
+        ],
+        "targeted": [],
+    },
+]
+
+
+async def _seed_campaigns(session) -> None:
+    """Insert the demo campaigns, their per-repo targets, and the verified-closed snapshot.
+
+    A targeted finding marked resolved gets its ``audit_findings`` row stamped, which is what the
+    ``campaign_verification`` join reads — so the UI shows a real "resolved 1/2", computed the same
+    way it is in production rather than hard-coded.
+    """
+    now = datetime.now(UTC)
+    for spec in CAMPAIGNS:
+        await session.merge(
+            Campaign(
+                id=spec["id"],
+                name=spec["name"],
+                operation=spec["operation"],
+                params={},
+                created_by="seed",
+                created_at=now - timedelta(days=spec["age_days"], hours=2),
+                status=spec["status"],
+            )
+        )
+        for i, (repo_id, status, pr_number, diff) in enumerate(spec["targets"]):
+            await session.merge(
+                CampaignTarget(
+                    id=spec["id"] * 10 + i,
+                    campaign_id=spec["id"],
+                    repo_id=repo_id,
+                    status=status,
+                    pr_number=pr_number,
+                    pr_url=(
+                        f"https://github.com/{DEMO_ORG}/{_repo_name(repo_id)}/pull/{pr_number}"
+                        if pr_number
+                        else None
+                    ),
+                    diff_preview=diff,
+                    error=None,
+                )
+            )
+        for i, (repo_id, ftype, severity, ref, resolved) in enumerate(spec["targeted"]):
+            fp = fingerprint(repo_id, WORKFLOW_PATH, ftype.value, ref)
+            await session.merge(
+                CampaignFinding(
+                    id=spec["id"] * 10 + i,
+                    campaign_id=spec["id"],
+                    repo_id=repo_id,
+                    fingerprint=fp,
+                    finding_type=ftype.value,
+                    severity=severity.value,
+                )
+            )
+            if resolved:
+                # The merged PR actually closed it — stamp the live finding so the join counts it.
+                await session.execute(
+                    update(AuditFinding)
+                    .where(AuditFinding.fingerprint == fp)
+                    .values(resolved_at=now - timedelta(days=spec["age_days"] - 1))
+                )
+
+
+def _repo_name(repo_id: int) -> str:
+    return next((r["name"] for r in REPOS if r["id"] == repo_id), f"repo-{repo_id}")
+
+
 async def main() -> None:
     await _ensure_sqlite_schema()
     sessionmaker = get_sessionmaker()
-    totals = {"runs": 0, "findings": 0, "jobs": 0}
+    totals = {"runs": 0, "findings": 0, "jobs": 0, "campaigns": 0}
 
     async with sessionmaker() as session:
         await upsert_installation(
@@ -471,6 +646,9 @@ async def main() -> None:
                 session, repo_id=repo_id, path=path, name=descriptor["name"], descriptor=descriptor
             )
 
+        await _seed_campaigns(session)
+        totals["campaigns"] = len(CAMPAIGNS)
+
         # Pipeline workflows + their latest run + a job/step tree, so each Pipelines node shows a
         # live status (and the Deploy node shows it failed at `terraform apply`).
         for (
@@ -499,7 +677,8 @@ async def main() -> None:
         f"Seeded installation {INSTALLATION_ID} ({DEMO_ORG}): {len(REPOS)} repos, "
         f"{len(REPOS) + len(PIPELINE_RUNS)} workflows, {totals['runs']} runs, "
         f"{totals['jobs']} jobs (with step trees), {totals['findings']} findings, "
-        f"{len(REPOS)} drift bindings, {len(RELATIONS)} workflow relations.\n"
+        f"{len(REPOS)} drift bindings, {len(RELATIONS)} workflow relations, "
+        f"{totals['campaigns']} campaigns.\n"
         "Open the dashboard, or:  curl localhost:8000/api/v1/repos"
     )
 

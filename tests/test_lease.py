@@ -44,7 +44,26 @@ async def test_second_holder_is_denied_while_lease_live(session):
 async def test_holder_can_refresh_its_own_lease(session):
     assert await claim_lease(session, name="sweep:audit", holder="a:1", ttl_seconds=60) is True
     # re-claiming while still live is the heartbeat path — extends the TTL, still True
+    assert (
+        await claim_lease(session, name="sweep:audit", holder="a:1", ttl_seconds=60, refresh=True)
+        is True
+    )
+
+
+async def test_fresh_claim_by_same_holder_is_refused_while_live(session):
+    # A cron that re-fires inside the TTL runs in the same process (same holder). A plain claim
+    # must not re-enter the sweep — only the explicit heartbeat refresh may extend it.
     assert await claim_lease(session, name="sweep:audit", holder="a:1", ttl_seconds=60) is True
+    assert await claim_lease(session, name="sweep:audit", holder="a:1", ttl_seconds=60) is False
+
+
+def test_every_cron_pins_its_minute():
+    # arq treats an omitted ``minute`` as "every minute" — a sweep scheduled by hour alone
+    # re-fires 60x in that hour (review 2026-11, P0 #1). Every cron must pin its minute(s).
+    from actionsplane.sync.worker import WorkerSettings
+
+    for job in WorkerSettings.cron_jobs:
+        assert job.minute is not None, f"{job.name} has no minute= (fires every minute)"
 
 
 async def test_expired_lease_is_taken_over(session):

@@ -1,8 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
-import { api } from "../api";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { api, isUnconfigured } from "../api";
+import { useWriteGate } from "../hooks/useWriteGate";
 import { CampaignButton } from "./CampaignButton";
 import { EmptyState, ErrorBanner, ExternalLink, IconLayers, TableSkeleton } from "./ui";
-import type { RadarEntry } from "../types";
+import type { RadarEntry, RuntimeImpact } from "../types";
 
 const STATUS_CLASS: Record<string, string> = {
   overdue: "critical",
@@ -25,6 +26,96 @@ function countdown(days: number | null): string {
   if (days < 0) return `${Math.abs(days)}d overdue`;
   if (days === 0) return "today";
   return `${days}d left`;
+}
+
+/**
+ * N4 — the transitive half of the radar.
+ *
+ * The table above reads what your *workflows* declare. It cannot see the thing that actually
+ * breaks a job when GitHub retires a Node runtime: the `runs.using` inside each consumed action's
+ * own `action.yml`. A fully SHA-pinned workflow on a current runner still dies the day Node 20 goes
+ * if the action it pins is a node20 action. This reads those actions (and one level into composite
+ * actions, which is the case nobody can see from their own repo).
+ *
+ * On demand, because unlike the rest of the radar it costs one GitHub read per distinct action.
+ */
+function ActionRuntimes() {
+  const scan = useMutation({ mutationFn: () => api.actionRuntimes() });
+  // Operator-only on the server: each inspected action spends the shared GitHub rate budget.
+  const gate = useWriteGate("operate");
+  const report = scan.data;
+  const entries = report?.entries ?? [];
+  const truncated = report ? report.actions_total > report.actions_scanned : false;
+
+  return (
+    <div className="card require-check" style={{ marginTop: 22 }}>
+      <div className="rule-name">Action runtimes (transitive)</div>
+      <div className="rule-impact" style={{ marginBottom: 12 }}>
+        Reads the <span className="mono">runs.using</span> declared inside every action your fleet
+        consumes — including actions reached only through a composite action, which your workflow
+        never names. This is the deprecation you cannot see from your own YAML.
+      </div>
+
+      <button
+        className="btn primary"
+        onClick={() => scan.mutate()}
+        disabled={!gate.ok || scan.isPending}
+        title={gate.reason ?? undefined}
+      >
+        {scan.isPending ? "Reading action metadata…" : "Scan consumed actions"}
+      </button>
+
+      {isUnconfigured(scan.error) ? (
+        <p className="settings-hint">
+          Needs a GitHub App — each consumed action's <span className="mono">action.yml</span> is read
+          from GitHub, so this scan is unavailable in offline and seeded modes.
+        </p>
+      ) : (
+        scan.isError && <ErrorBanner error={scan.error} />
+      )}
+
+      {report && (
+        <>
+          <div className="rule-impact" style={{ margin: "12px 0 6px" }}>
+            Inspected <strong>{report.actions_scanned}</strong> of {report.actions_total} distinct
+            action{report.actions_total === 1 ? "" : "s"} across {report.workflows_scanned} workflows
+            {report.unresolved > 0 && <> · {report.unresolved} unreadable</>}
+            {truncated && <> · capped, re-run with a higher limit for the rest</>}.
+          </div>
+
+          {entries.length === 0 ? (
+            <p className="settings-hint">
+              No consumed action declares a deprecated runtime. {report.unresolved > 0 && (
+                <>
+                  ({report.unresolved} action{report.unresolved === 1 ? "" : "s"} couldn't be read —
+                  private or renamed — so they're unknown, not cleared.)
+                </>
+              )}
+            </p>
+          ) : (
+            <ul className="rc-results bp-rows">
+              {entries.map((e: RuntimeImpact) => (
+                <li key={`${e.action}@${e.ref}|${e.transitive_via ?? ""}`}>
+                  <span className="mono ct-name">{e.action}</span>
+                  <span className="bp-detail">
+                    <span className="mono">{e.using}</span> → {e.replacement}
+                    {e.transitive_via && <> · via {e.transitive_via}</>} ·{" "}
+                    <ExternalLink href={e.reference}>changelog</ExternalLink>
+                  </span>
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    {e.workflows} wf · {e.repos} repo{e.repos === 1 ? "" : "s"}
+                  </span>
+                  <span className={`sev ${e.status === "removed" ? "critical" : "high"}`}>
+                    {e.status === "removed" ? "removed" : countdown(e.days_until)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </div>
+  );
 }
 
 export function RadarTab() {
@@ -116,6 +207,8 @@ export function RadarTab() {
           </table>
         </div>
       )}
+
+      <ActionRuntimes />
     </section>
   );
 }

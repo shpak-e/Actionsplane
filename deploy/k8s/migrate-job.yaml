@@ -1,5 +1,7 @@
 # Runs Alembic migrations once. Apply this and wait for completion before the app Deployments
-# (or use a Helm pre-install/pre-upgrade hook). Re-running is safe (no-op when already at head).
+# (the Helm chart runs it as a post-install/pre-upgrade hook). Re-running is safe (no-op when
+# already at head). The app pods tolerate starting first: nothing touches the DB at startup and
+# /healthz is DB-free, so requests just fail until the schema lands.
 apiVersion: batch/v1
 kind: Job
 metadata:

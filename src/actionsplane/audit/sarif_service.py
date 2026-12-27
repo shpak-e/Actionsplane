@@ -26,7 +26,7 @@ from actionsplane.audit.findings import Finding
 from actionsplane.audit.sarif import findings_to_sarif
 from actionsplane.config import get_settings
 from actionsplane.db.models import AuditFinding, Repo
-from actionsplane.db.repository import get_repo, open_findings
+from actionsplane.db.repository import NATIVE_FINDING_TYPES, get_repo, open_findings
 from actionsplane.github.client import GitHubClient
 from actionsplane.github.factory import app_jwt, client_for_installation
 from actionsplane.models.enums import FindingType, Severity
@@ -65,7 +65,16 @@ async def upload_repo_sarif(
     ``httpx.HTTPStatusError`` if GitHub rejects the upload (e.g. missing scope).
     """
     with span("sarif.upload", **{"repo": f"{repo.owner}/{repo.name}"}) as s:
-        rows = await open_findings(session, repo_id=repo.id)
+        # The complete set, not a page: Code Scanning treats an upload as the whole analysis, so
+        # findings missing from it get their alerts closed. Only ActionsPlane's own (native)
+        # findings are uploaded — imported ``tool:rule`` findings belong to their scanner's own
+        # SARIF, and ``FindingType("zizmor:…")`` used to raise, failing the upload for that repo
+        # forever (P1 #18).
+        rows = [
+            r
+            for r in await open_findings(session, repo_id=repo.id, limit=None)
+            if r.finding_type in NATIVE_FINDING_TYPES
+        ]
         sarif = findings_to_sarif([_row_to_finding(r) for r in rows])
         branch = repo.default_branch or "main"
         if ref is None:

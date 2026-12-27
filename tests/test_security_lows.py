@@ -23,11 +23,12 @@ def test_campaign_operation_accepts_known_shape():
 @pytest.mark.asyncio
 async def test_dry_run_rejects_unimplemented_operation():
     # An operation without a dry-run path must raise, never silently fall through to pin-shas.
-    # ``inject-step`` is the one W3 op not yet implemented end-to-end.
+    # Every *registered* op is now implemented (test_w3_operations asserts the two sets match), so
+    # this guards the remaining case: a name that reaches the executor without a handler at all.
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))) as c:
         gh = GitHubClient("tok", client=c, api_url="https://api.github.com")
         with pytest.raises(NotImplementedError):
-            await dry_run_repo(gh, "acme", "infra", operation="inject-step")
+            await dry_run_repo(gh, "acme", "infra", operation="rewrite-everything")
 
 
 # --- L-2: AST-based pin resolver --------------------------------------------------------------

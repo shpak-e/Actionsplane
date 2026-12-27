@@ -8,8 +8,10 @@ spec:
     app.kubernetes.io/component: frontend
     app.kubernetes.io/instance: {{ .Release.Name }}
   ports:
+    # Service stays on :80 (what the Ingress targets); the pod listens on 8080 because the image is
+    # unprivileged nginx (uid 101), which can't bind below 1024.
     - port: 80
-      targetPort: 80
+      targetPort: http
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -31,13 +33,31 @@ spec:
         app.kubernetes.io/component: frontend
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      # uid/gid 101 = the `nginx` user baked into nginxinc/nginx-unprivileged.
+      securityContext: { runAsNonRoot: true, runAsUser: 101, runAsGroup: 101 }
       containers:
         - name: frontend
           image: {{ include "actionsplane.image" (dict "ctx" . "name" .Values.frontend.imageName) }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          ports: [{ containerPort: 80 }]
+          ports: [{ name: http, containerPort: 8080 }]
+          # Root FS is read-only, so nginx's only writable paths are these emptyDirs: /tmp holds the
+          # pid file and client/proxy temp files (the unprivileged image's nginx.conf puts them
+          # there), /var/cache/nginx is the stock cache dir.
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: nginx-cache, mountPath: /var/cache/nginx }
           readinessProbe:
-            httpGet: { path: /, port: 80 }
+            httpGet: { path: /, port: http }
             initialDelaySeconds: 5
             periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 20
           resources: {{- toYaml .Values.frontend.resources | nindent 12 }}
+          securityContext: {{- include "actionsplane.containerSecurity" . | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: nginx-cache
+          emptyDir: {}

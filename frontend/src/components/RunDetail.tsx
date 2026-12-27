@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { useRepos } from "../hooks/useRepos";
+import { useWriteGate } from "../hooks/useWriteGate";
 import { branchUrl, commitUrl, jobLogUrl, runUrl } from "../lib/github";
 import { duration, relativeTime, shortSha } from "../lib/format";
 import {
@@ -35,6 +36,7 @@ export function RunDetail({ run, onClose }: { run: Run; onClose: () => void }) {
   const { byId } = useRepos();
   const repo = byId.get(run.repo_id);
   const qc = useQueryClient();
+  const gate = useWriteGate("operate");
   const { data: jobs = [] } = useQuery({ queryKey: ["jobs", run.id], queryFn: () => api.jobs(run.id) });
   const rerun = useMutation({
     mutationFn: () => api.rerun(run.id),
@@ -114,11 +116,12 @@ export function RunDetail({ run, onClose }: { run: Run; onClose: () => void }) {
                 </span>
               </ExternalLink>
             )}
-            {run.status === "completed" && (
+            {run.status === "completed" && !gate.needsToken && (
               <button
                 className="btn sm primary"
                 onClick={() => rerun.mutate()}
-                disabled={rerun.isPending}
+                disabled={!gate.ok || rerun.isPending}
+                title={gate.reason ?? "Re-run this workflow on GitHub"}
               >
                 <IconRefresh className={rerun.isPending ? "spin" : ""} />
                 {rerun.isPending ? "Re-running…" : "Re-run"}

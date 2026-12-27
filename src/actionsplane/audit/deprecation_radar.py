@@ -78,7 +78,12 @@ async def scan_fleet(
     for rel in await session.scalars(select(WorkflowRelation)):
         scanned += 1
         desc = rel.descriptor or {}
-        for hit in match_facts(desc.get("runs_on", []), desc.get("uses", []), feed):
+        for hit in match_facts(
+            desc.get("runs_on", []),
+            desc.get("uses", []),
+            feed,
+            resolved=desc.get("uses_resolved") or {},
+        ):
             eid = hit.entry.id
             workflows[eid] = workflows.get(eid, 0) + 1
             repos.setdefault(eid, set()).add(rel.repo_id)

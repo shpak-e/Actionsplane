@@ -8,7 +8,7 @@ them to response models.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -52,6 +52,7 @@ from actionsplane.db.models import (
     WorkflowTemplate,
     WriteAuditLog,
 )
+from actionsplane.models.enums import FindingType
 
 # Postgres caps a statement at 65,535 bind parameters; an ``IN (...)`` over a whole fleet's worth
 # of ids can approach that. Chunk id lists well under the ceiling and union the results in Python
@@ -464,14 +465,18 @@ async def open_findings(
     repo_id: int | None = None,
     severity: str | None = None,
     finding_type: str | None = None,
-    limit: int = 1000,
+    limit: int | None = 1000,
     offset: int = 0,
 ) -> list[AuditFinding]:
-    """A page of open (unresolved) findings, filtered in SQL, newest first."""
+    """A page of open (unresolved) findings, filtered in SQL, newest first. ``limit=None`` returns
+    them all — for callers that need the complete set (e.g. a SARIF upload, where a truncated set
+    makes Code Scanning *close* the alerts left out)."""
     stmt = _open_findings_filter(
         select(AuditFinding), repo_id=repo_id, severity=severity, finding_type=finding_type
     )
-    stmt = stmt.order_by(AuditFinding.last_seen_at.desc()).limit(limit).offset(offset)
+    stmt = stmt.order_by(AuditFinding.last_seen_at.desc(), AuditFinding.id.desc()).offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return list((await session.scalars(stmt)).all())
 
 
@@ -542,20 +547,51 @@ async def upsert_finding(session: AsyncSession, row: dict[str, Any]) -> None:
     await session.execute(stmt)
 
 
+# The finding types the native audit engine produces. Imported SARIF findings are typed
+# ``"{tool}:{ruleId}"`` and have their own lifecycle (each ingest resolves its own tool's stale
+# rows), so a native audit must never resolve them.
+NATIVE_FINDING_TYPES: frozenset[str] = frozenset(t.value for t in FindingType)
+
+
 async def resolve_stale_findings(
-    session: AsyncSession, *, repo_id: int, seen_fingerprints: set[str]
-) -> None:
-    """Mark open findings for a repo that were NOT seen this run as resolved."""
+    session: AsyncSession,
+    *,
+    repo_id: int,
+    seen_fingerprints: set[str],
+    skip_paths: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Mark open *native* findings for a repo that were NOT seen this run as resolved.
+
+    ``skip_paths`` are workflow files this audit could not fetch or parse: their findings were not
+    re-evaluated, so not seeing them is no evidence of a fix — they stay open (review 2026-11, P0
+    #5). Imported SARIF findings are never touched here (see ``NATIVE_FINDING_TYPES``).
+
+    Returns one dict per row that *transitioned* to resolved by this call (RETURNING, so a finding
+    already resolved on an earlier sweep is not reported again) — which is what lets the caller
+    alert on `finding.resolved` exactly once per fix.
+    """
+    conditions = [
+        AuditFinding.repo_id == repo_id,
+        AuditFinding.resolved_at.is_(None),
+        AuditFinding.fingerprint.notin_(seen_fingerprints or [""]),
+        AuditFinding.finding_type.in_(NATIVE_FINDING_TYPES),
+    ]
+    if skip_paths:
+        conditions.append(or_(AuditFinding.path.is_(None), AuditFinding.path.notin_(skip_paths)))
     stmt = (
         update(AuditFinding)
-        .where(
-            AuditFinding.repo_id == repo_id,
-            AuditFinding.resolved_at.is_(None),
-            AuditFinding.fingerprint.notin_(seen_fingerprints or [""]),
-        )
+        .where(*conditions)
         .values(resolved_at=datetime.now(UTC))
+        .returning(
+            AuditFinding.fingerprint,
+            AuditFinding.finding_type,
+            AuditFinding.severity,
+            AuditFinding.message,
+            AuditFinding.path,
+        )
     )
-    await session.execute(stmt)
+    rows = (await session.execute(stmt)).mappings().all()
+    return [dict(r) for r in rows]
 
 
 async def resolve_stale_findings_for_source(
@@ -922,9 +958,17 @@ async def get_api_token_by_hash(session: AsyncSession, token_hash: str) -> ApiTo
     ).first()
 
 
-async def count_api_tokens(session: AsyncSession) -> int:
-    """How many API tokens exist — lets auth tell 'open mode' from 'configured, deny'."""
-    return int((await session.scalar(select(func.count()).select_from(ApiToken))) or 0)
+async def count_api_tokens(session: AsyncSession, *, role: str | None = None) -> int:
+    """How many API tokens exist (optionally of one ``role``) — lets auth tell 'open mode' from
+    'configured, deny', and token revocation refuse to remove the last admin."""
+    stmt = select(func.count()).select_from(ApiToken)
+    if role is not None:
+        stmt = stmt.where(ApiToken.role == role)
+    return int((await session.scalar(stmt)) or 0)
+
+
+async def get_api_token(session: AsyncSession, token_id: int) -> ApiToken | None:
+    return await session.get(ApiToken, token_id)
 
 
 async def delete_api_token(session: AsyncSession, token_id: int) -> bool:
@@ -974,6 +1018,17 @@ async def mark_notified(session: AsyncSession, event_key: str) -> bool:
         .returning(NotificationSent.event_key)
     )
     return (await session.execute(stmt)).first() is not None
+
+
+async def clear_notified(session: AsyncSession, event_keys: Iterable[str]) -> None:
+    """Release one-time alert claims so the event can fire again. Used when the state an alert
+    described flips back (a resolved finding reopens, a drift returns to clean): the ledger then
+    tracks *episodes* instead of silencing a fingerprint forever."""
+    keys = list(event_keys)
+    for i in range(0, len(keys), 500):
+        await session.execute(
+            delete(NotificationSent).where(NotificationSent.event_key.in_(keys[i : i + 500]))
+        )
 
 
 async def delivery_seen(session: AsyncSession, delivery_id: str) -> bool:
@@ -1036,13 +1091,18 @@ async def list_write_audit(
     return list((await session.scalars(stmt)).all())
 
 
-async def claim_lease(session: AsyncSession, *, name: str, holder: str, ttl_seconds: int) -> bool:
+async def claim_lease(
+    session: AsyncSession, *, name: str, holder: str, ttl_seconds: int, refresh: bool = False
+) -> bool:
     """Atomically claim/refresh a named lease. True iff ``holder`` now owns it (Phase 5.3).
 
-    One conditional upsert: insert the lease, or take it over iff it has expired or is already
-    held by this claimant (re-claiming refreshes the TTL — a cheap heartbeat). The condition
-    lives in the ``ON CONFLICT ... WHERE`` so two workers racing on the same tick see exactly
-    one True — the same atomicity argument as ``try_record_delivery``. Dialect-portable.
+    One conditional upsert: insert the lease, or take it over iff it has expired — or, with
+    ``refresh=True`` (a heartbeat), iff it is already held by this claimant, which extends the
+    TTL. A *fresh* claim never succeeds against a live lease, even the caller's own: otherwise a
+    cron that fires again inside the TTL (same process → same holder) re-enters a sweep that is
+    still running or just finished. The condition lives in the ``ON CONFLICT ... WHERE`` so two
+    workers racing on the same tick see exactly one True — the same atomicity argument as
+    ``try_record_delivery``. Dialect-portable.
     """
     now = datetime.now(UTC)
     expires_at = now + timedelta(seconds=ttl_seconds)
@@ -1050,7 +1110,9 @@ async def claim_lease(session: AsyncSession, *, name: str, holder: str, ttl_seco
     stmt = stmt.on_conflict_do_update(
         index_elements=["name"],
         set_={"holder": holder, "expires_at": expires_at},
-        where=or_(Lease.expires_at <= now, Lease.holder == holder),
+        where=or_(Lease.expires_at <= now, Lease.holder == holder)
+        if refresh
+        else Lease.expires_at <= now,
     )
     result = await session.execute(stmt)
     await session.commit()

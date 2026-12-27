@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 
 # A campaign operation name flows into a git ref (refs/heads/actionsplane/<op>-<id>), PR titles,
 # and commit messages, so constrain it to a safe charset before it ever reaches those (review §4
@@ -19,6 +19,14 @@ class IdentityOut(BaseModel):
 
     actor: str
     role: str
+
+
+class SseTicketOut(BaseModel):
+    """A single-use ticket for opening the SSE stream (``EventSource`` can't send a header).
+    ``ticket`` is null in tokenless open mode, where the stream needs no credential."""
+
+    ticket: str | None
+    expires_in: int
 
 
 class ApiTokenOut(BaseModel):
@@ -318,6 +326,107 @@ class RequireCheckResult(BaseModel):
     ruleset_id: int | None = None
 
 
+class BranchProtectionRow(BaseModel):
+    """One repo's effective default-branch protection (W7 read)."""
+
+    repo_id: int
+    repo: str | None = None
+    branch: str
+    status: str  # protected | partial | unprotected | error
+    detail: str | None = None
+    protected: bool = False
+    requires_pull_request: bool = False
+    required_approving_reviews: int = 0
+    required_checks: list[str] = []
+    blocks_force_push: bool = False
+    rulesets: int = 0
+    legacy_protection: bool = False
+
+
+class BranchProtectionRollup(BaseModel):
+    repos: int
+    scanned: int
+    protected: int
+    partial: int
+    unprotected: int
+    errors: int
+    requiring_checks: int
+
+
+class BranchProtectionOut(BaseModel):
+    rollup: BranchProtectionRollup
+    repos: list[BranchProtectionRow]
+
+
+class DirectPushCommit(BaseModel):
+    sha: str
+    author: str | None = None
+    message: str | None = None
+    committed_at: str | None = None
+
+
+class DirectPushActor(BaseModel):
+    actor: str
+    commits: int
+
+
+class DirectPushRow(BaseModel):
+    """One repo's direct-push spot check: commits on the default branch with no associated PR."""
+
+    repo_id: int
+    repo: str | None = None
+    branch: str
+    status: str  # ok | error
+    detail: str | None = None
+    sampled: int = 0
+    direct_pushes: int = 0
+    via_pull_request: int = 0
+    actors: list[DirectPushActor] = []
+    samples: list[DirectPushCommit] = []
+
+
+class DirectPushRollup(BaseModel):
+    repos: int
+    scanned: int
+    repos_with_direct_pushes: int
+    direct_pushes: int
+    commits_sampled: int
+    errors: int
+
+
+class DirectPushOut(BaseModel):
+    sample_size: int
+    rollup: DirectPushRollup
+    repos: list[DirectPushRow]
+
+
+class RuntimeImpactOut(BaseModel):
+    """One consumed action still declaring a deprecated ``runs.using`` runtime (N4)."""
+
+    action: str
+    ref: str
+    using: str
+    replacement: str
+    status: str  # removed | deprecated
+    deadline: str | None = None
+    days_until: int | None = None
+    reference: str
+    transitive_via: str | None = None
+    workflows: int
+    repos: int
+    affected_repo_ids: list[int] = []
+    samples: list[dict] = []
+
+
+class RuntimeReportOut(BaseModel):
+    as_of: str
+    actions_scanned: int
+    actions_total: int
+    workflows_scanned: int
+    unresolved: int
+    entries: list[RuntimeImpactOut]
+
+
 class RequireCheckOut(BaseModel):
     check: str
     results: list[RequireCheckResult]
@@ -360,6 +469,24 @@ class CampaignCreate(BaseModel):
         if not _OPERATION_RE.match(v):
             raise ValueError("operation must match ^[A-Za-z0-9._-]+$")
         return v
+
+    @field_validator("repo_ids")
+    @classmethod
+    def _dedupe_repo_ids(cls, v: list[int]) -> list[int]:
+        # A repeated id would create a duplicate target and a duplicate PR attempt.
+        v = list(dict.fromkeys(v))
+        if len(v) > 5000:
+            raise ValueError("at most 5000 repo_ids per campaign")
+        return v
+
+    @model_validator(mode="after")
+    def _operation_params(self) -> CampaignCreate:
+        # Fail at create time with a 422, not later as N failed targets after a dry-run.
+        if self.operation == "inject-step":
+            from actionsplane.executor.operations import validate_inject_step
+
+            validate_inject_step((self.params or {}).get("step"))
+        return self
 
 
 class CampaignTargetOut(BaseModel):
@@ -479,10 +606,24 @@ class AuditLogEntryOut(BaseModel):
 
 
 class ModeOut(BaseModel):
-    """Whether the dashboard should show live updates (App mode) or a Sync button (offline)."""
+    """How this install is wired: where fleet data comes from, and whether writes are enabled.
+
+    ``mode`` is the one-word summary the UI badges (UI-3) so an operator can tell at a glance
+    whether they are looking at a live fleet or demo data:
+
+    * ``app``     — a GitHub App is configured; webhooks + live SSE updates.
+    * ``offline`` — no App; a fixed repo list is pulled read-only on Sync.
+    * ``seeded``  — neither; whatever is in the DB (typically ``scripts/seed_local.py`` demo data).
+
+    ``bulk_edits_enabled`` mirrors the server-side write gate so the UI can disable Apply *with a
+    reason* instead of letting the click fail with a 403 (the campaign/governance services enforce
+    it regardless — this field is presentation only).
+    """
 
     offline: bool
     live: bool
+    mode: str
+    bulk_edits_enabled: bool
     repos: list[str] = []
     synced_at: datetime | None = None
 

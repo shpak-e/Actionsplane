@@ -74,7 +74,8 @@ redis:
   # ACTIONSPLANE_REDIS_PASSWORD.
   auth: true
 
-# Run the Alembic migration as a pre-install/pre-upgrade hook.
+# Run the Alembic migration as a post-install/pre-upgrade hook (post-install because on a first
+# install the bundled Postgres + ConfigMap don't exist yet — see templates/migrate-job.yaml).
 migrate:
   enabled: true
 
@@ -102,7 +103,7 @@ ingress:
 # templates/networkpolicy.yaml.
 networkPolicy:
   enabled: true
-  # Restrict the ingress-facing pods (api :8000, ingestor :8001, frontend :80) to traffic from
+  # Restrict the ingress-facing pods (api :8000, ingestor :8001, frontend :8080) to traffic from
   # your ingress controller's namespace. Set to that namespace's labels, e.g. for ingress-nginx:
   #   ingressControllerNamespaceSelector:
   #     kubernetes.io/metadata.name: ingress-nginx

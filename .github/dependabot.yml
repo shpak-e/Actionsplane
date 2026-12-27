@@ -1,9 +1,12 @@
-# Dependabot — weekly dependency PRs across the three ecosystems in this repo.
+# Dependabot — weekly dependency PRs across the four ecosystems in this repo.
 # GitHub Actions pins are grouped so a single PR bumps them together (they change often
 # and we keep them SHA-pinned); Python and npm minor/patch bumps are grouped to cut noise.
 version: 2
 updates:
-  - package-ecosystem: pip
+  # `uv`, not `pip`: the project is locked by uv.lock (there is no requirements.txt), and the pip
+  # ecosystem doesn't read uv.lock — so it silently never opened a Python PR. The uv ecosystem bumps
+  # uv.lock, which is what CI (--locked), pip-audit and the images (--frozen) all consume.
+  - package-ecosystem: uv
     directory: "/"
     schedule:
       interval: weekly
@@ -33,4 +36,16 @@ updates:
       interval: weekly
     groups:
       actions:
+        patterns: ["*"]
+
+  # FROM base images in the Dockerfiles (python / node / nginx-unprivileged), grouped into one weekly
+  # PR. Review line bumps by hand — a python or node bump changes the runtime the lockfiles were
+  # tested on. The `COPY --from=ghcr.io/astral-sh/uv:<ver>` pin is not a FROM line: bump it by hand,
+  # together with ci.yml's setup-uv `version:`.
+  - package-ecosystem: docker
+    directories: ["/deploy", "/deploy/docker"]
+    schedule:
+      interval: weekly
+    groups:
+      docker-base-images:
         patterns: ["*"]

@@ -2,7 +2,8 @@
 # our own workflows. We dogfood ActionsPlane's own thesis: third-party actions are
 # SHA-pinned (not @v4) so a tag-retargeting attack can't silently change what runs here,
 # and every checkout drops its credential (`persist-credentials: false`) so a later step
-# can't reuse it. uv is installed via the official script to keep the action surface minimal.
+# can't reuse it. uv comes from the SHA-pinned astral-sh/setup-uv with an exact uv version (not
+# `curl | sh` of whatever install.sh serves today), and the scanners run at pinned versions.
 name: ci
 
 on:
@@ -24,16 +25,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      # actions/checkout@v4.2.2
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      # actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
+      # astral-sh/setup-uv@v10.4.2 — uv itself pinned too (match deploy/Dockerfile's uv image).
+      # Cache off: same posture as release.yml; a cold `uv sync` is a few seconds.
       - name: Install uv
-        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.11.7"
+          enable-cache: false
 
+      # --locked (not --frozen): fail if uv.lock disagrees with pyproject.toml, instead of
+      # silently installing a stale lock. The images install from the same lock (--frozen).
       - name: Sync dependencies (locked)
-        run: uv sync --frozen --extra dev
+        run: uv sync --locked --extra dev
 
       - name: Lint
         run: |
@@ -51,13 +59,13 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      # actions/checkout@v4.2.2
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      # actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      # actions/setup-node@v4.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      # actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "22"
           cache: npm
@@ -72,9 +80,29 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: CSP script hashes match the built index.html
+        # deploy/docker/nginx.conf pins each inline <script> in index.html by sha256 (no
+        # 'unsafe-inline'). Editing the script without updating the hash makes browsers silently
+        # refuse it in production only — catch that drift here. Hash = base64(sha256(text between
+        # the tags)), CRLF normalised to LF exactly as the HTML parser does before hashing.
+        run: |
+          node -e '
+            const fs = require("fs"), crypto = require("crypto");
+            const html = fs.readFileSync("dist/index.html", "utf8").replace(/\r\n?/g, "\n");
+            const conf = fs.readFileSync("../deploy/docker/nginx.conf", "utf8");
+            let bad = 0;
+            for (const m of html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)) {
+              const h = "sha256-" + crypto.createHash("sha256").update(m[1], "utf8").digest("base64");
+              if (conf.includes(h)) console.log(`ok ${h}`);
+              else { console.error(`deploy/docker/nginx.conf script-src is missing ${h}`); bad = 1; }
+            }
+            process.exit(bad);
+          '
+
       - name: Dependency CVE scan (npm audit, non-blocking)
-        # Surfaces known-vulnerable frontend deps at high+ severity. Non-blocking (|| true) like the
-        # backend pip-audit — informational until we decide to gate on it (review §4 / 5.0.7).
+        # Surfaces known-vulnerable frontend deps at high+ severity. Non-blocking (|| true) —
+        # informational until we decide to gate on it like the (now blocking) backend pip-audit
+        # (review §4 / 5.0.7).
         run: npm audit --audit-level=high || true
 
   migrations:
@@ -99,16 +127,23 @@ jobs:
       # Point alembic at the service container instead of the config default.
       ACTIONSPLANE_DATABASE_URL: postgresql+asyncpg://actionsplane:actionsplane@localhost:5432/actionsplane
     steps:
-      # actions/checkout@v4.2.2
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      # actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
+      # astral-sh/setup-uv@v10.4.2 — uv itself pinned too (match deploy/Dockerfile's uv image).
+      # Cache off: same posture as release.yml; a cold `uv sync` is a few seconds.
       - name: Install uv
-        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.11.7"
+          enable-cache: false
 
+      # --locked (not --frozen): fail if uv.lock disagrees with pyproject.toml, instead of
+      # silently installing a stale lock. The images install from the same lock (--frozen).
       - name: Sync dependencies (locked)
-        run: uv sync --frozen --extra dev
+        run: uv sync --locked --extra dev
 
       - name: Apply migrations to head
         run: uv run alembic upgrade head
@@ -123,25 +158,37 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      # actions/checkout@v4.2.2
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      # actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
+      # astral-sh/setup-uv@v10.4.2 — uv itself pinned too (match deploy/Dockerfile's uv image).
+      # Cache off: same posture as release.yml; a cold `uv sync` is a few seconds.
       - name: Install uv
-        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.11.7"
+          enable-cache: false
 
       - name: Audit our own workflows (zizmor)
         env:
           # Lets zizmor run its online checks (impostor-commit, ref-confusion,
           # known-vulnerable-actions) against the pinned action SHAs.
           GH_TOKEN: ${{ github.token }}
-        run: uvx zizmor@1 --persona=regular .github/workflows/
+        run: uvx zizmor@1.33.1 --persona=regular .github/workflows/
 
-      - name: Dependency CVE scan (pip-audit, non-blocking)
-        # Advisories can land against transitive deps we can't immediately fix; surface them
-        # without blocking merges (Dependabot files the fix PRs). Flip to blocking once green.
-        continue-on-error: true
+      - name: Dependency CVE scan (pip-audit, blocking)
+        # Blocking: a known-vulnerable locked dependency fails CI. Scans exactly what the images
+        # install (the uv.lock export). Fix by bumping the lock (`uv lock --upgrade-package <pkg>`);
+        # Dependabot (uv ecosystem) files those PRs.
+        #
+        # Advisories with NO fixed release can't be bumped away — accept each one explicitly in the
+        # list below (one `--ignore-vuln <ID>` per line, with a why + revisit date). Keep it short.
         run: |
           uv export --frozen --no-emit-project --no-hashes --format requirements-txt -o /tmp/requirements.txt
-          uvx pip-audit -r /tmp/requirements.txt
+          # --- accepted, unfixable advisories (ID — reason — revisit by) ---
+          IGNORES=(
+            # --ignore-vuln PYSEC-XXXX-NNNN   # <pkg>: no fixed release yet — revisit YYYY-MM-DD
+          )
+          uvx pip-audit==2.10.1 -r /tmp/requirements.txt "${IGNORES[@]}"

@@ -127,6 +127,44 @@ def test_oversize_body_rejected(app):
     assert r.status_code == 413
 
 
+def test_chunked_oversize_body_rejected_without_content_length(app, monkeypatch):
+    # No Content-Length (chunked transfer): the cap must be enforced while streaming, before the
+    # signature check — otherwise an unauthenticated client can buffer unbounded data in memory.
+    monkeypatch.setattr(ingestor_module, "MAX_BODY_BYTES", 1024)
+    fa, *_ = app
+
+    def chunks():
+        for _ in range(64):
+            yield b"x" * 512
+
+    with TestClient(fa) as client:
+        r = client.post(
+            "/webhook",
+            content=chunks(),
+            headers={
+                "X-GitHub-Event": "workflow_run",
+                "X-GitHub-Delivery": "d",
+                "X-Hub-Signature-256": "sha256=" + "0" * 64,
+            },
+        )
+    assert r.status_code == 413
+
+
+def test_non_ascii_signature_header_is_a_401_not_a_500(app):
+    fa, *_ = app
+    with TestClient(fa) as client:
+        r = client.post(
+            "/webhook",
+            content=b"{}",
+            headers={
+                "X-GitHub-Event": "workflow_run",
+                "X-GitHub-Delivery": "d",
+                "X-Hub-Signature-256": b"sha256=\xff",  # bytes: httpx rejects non-ASCII str
+            },
+        )
+    assert r.status_code == 401
+
+
 def test_invalid_json_rejected(app):
     fa, *_ = app
     body = b"{not json"

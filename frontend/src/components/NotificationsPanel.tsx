@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useHasOperateToken, promptForToken } from "../lib/auth";
-import { ChannelLogo, EmptyState, ErrorBanner, IconCheck, IconX, TableSkeleton } from "./ui";
+import { promptForToken } from "../lib/auth";
+import { useWriteGate } from "../hooks/useWriteGate";
+import { ChannelLogo, EmptyState, ErrorBanner, IconCheck, IconKey, IconX, TableSkeleton } from "./ui";
 import type { NotificationChannel } from "../types";
 
 const KIND_LABEL: Record<string, string> = { slack: "Slack", webhook: "Webhook", email: "Email" };
@@ -85,9 +86,17 @@ function ChannelRow({ channel, eventLabels }: { channel: NotificationChannel; ev
 }
 
 export function NotificationsPanel() {
-  const hasToken = useHasOperateToken();
+  // Channel config (webhook URLs, recipients) is operator-only on the server, reads included — so
+  // the list isn't even fetched until the role is known to allow it. A viewer gets the reason, not
+  // a 403 "couldn't load" banner.
+  const gate = useWriteGate("operate");
+  const canManage = gate.ok && !gate.pending;
   const qc = useQueryClient();
-  const channels = useQuery({ queryKey: ["notification-channels"], queryFn: api.notificationChannels });
+  const channels = useQuery({
+    queryKey: ["notification-channels"],
+    queryFn: api.notificationChannels,
+    enabled: canManage,
+  });
   const events = useQuery({ queryKey: ["notification-events"], queryFn: api.notificationEvents });
   const eventLabels = new Map((events.data ?? []).map((e) => [e.type, e.label]));
 
@@ -110,22 +119,23 @@ export function NotificationsPanel() {
   });
 
   const field = DEST_FIELD[kind];
-  const canCreate = hasToken && name.trim() && dest.trim();
+  const canCreate = canManage && name.trim() && dest.trim();
 
   return (
     <div>
       <p className="settings-hint" style={{ marginBottom: 16 }}>
         Route fleet events to Slack, a generic webhook, or email. Alerts fire once per event
         (de-duplicated), and delivery never blocks an audit or a campaign.
-        {!hasToken && (
+        {gate.needsToken && (
           <>
             {" "}
             <button className="link-cell" onClick={promptForToken}>
-              Set an operate token
+              {gate.reason}
             </button>{" "}
-            to manage channels.
+            Managing channels needs an operator token.
           </>
         )}
+        {gate.readOnly && <> {gate.reason}</>}
       </p>
 
       <div className="card notif-form">
@@ -190,9 +200,9 @@ export function NotificationsPanel() {
         <div className="notif-form-actions">
           <button
             className="btn primary"
-            onClick={() => (hasToken ? create.mutate() : promptForToken())}
-            disabled={hasToken ? !canCreate || create.isPending : false}
-            title={hasToken ? "" : "Set an operate token first"}
+            onClick={() => (gate.needsToken ? promptForToken() : create.mutate())}
+            disabled={gate.needsToken ? false : !canCreate || create.isPending}
+            title={gate.reason ?? ""}
           >
             {create.isPending ? "Adding…" : "Add channel"}
           </button>
@@ -202,7 +212,13 @@ export function NotificationsPanel() {
       <div className="settings-label" style={{ margin: "20px 0 10px" }}>
         Channels {channels.data ? `· ${channels.data.length}` : ""}
       </div>
-      {channels.isError ? (
+      {!gate.ok ? (
+        <EmptyState icon={<IconKey size={30} />} title="Channels need an operator token">
+          {gate.reason}
+        </EmptyState>
+      ) : gate.pending ? (
+        <TableSkeleton rows={3} />
+      ) : channels.isError ? (
         <ErrorBanner error={channels.error} />
       ) : channels.isLoading ? (
         <TableSkeleton rows={3} />

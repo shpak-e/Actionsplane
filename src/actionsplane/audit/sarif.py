@@ -83,7 +83,7 @@ def findings_to_sarif(findings: Sequence[Finding]) -> dict:
                         "name": "actionsplane",
                         "version": __version__,
                         "semanticVersion": __version__,
-                        "informationUri": "https://github.com/itamar/actionsplane",
+                        "informationUri": "https://github.com/shpak-e/Actionsplane",
                         "rules": [_rule(r) for r in rule_ids],
                     }
                 },

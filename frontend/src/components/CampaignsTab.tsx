@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useHasOperateToken } from "../lib/auth";
 import { useRepos } from "../hooks/useRepos";
+import { useWriteGate } from "../hooks/useWriteGate";
 import { relativeTime } from "../lib/format";
 import { operationLabel } from "../lib/labels";
 import {
+  DiffBlock,
   EmptyState,
   ErrorBanner,
   ExternalLink,
@@ -40,25 +41,6 @@ const STATUS_LABEL: Record<string, string> = {
 };
 function statusLabel(status: string): string {
   return STATUS_LABEL[status] ?? status.replace(/-/g, " ");
-}
-
-/** Render a unified diff string with per-line +/-/@ coloring (reuses the drift diff styles). */
-function DiffBlock({ text }: { text: string }) {
-  const lines = text.replace(/\n$/, "").split("\n");
-  return (
-    <div className="diff">
-      {lines.map((line, i) => {
-        const head = line[0];
-        const t =
-          head === "+" ? "add" : head === "-" ? "del" : head === "@" ? "meta" : "ctx";
-        return (
-          <div key={i} className={`diff-line ${t}`}>
-            <span className="diff-text">{line || " "}</span>
-          </div>
-        );
-      })}
-    </div>
-  );
 }
 
 function TargetRow({ target, repoName }: { target: CampaignTarget; repoName: string }) {
@@ -101,13 +83,14 @@ function VerifiedClosed({
   v,
   onVerify,
   verifying,
-  canVerify,
+  blockedReason,
   error,
 }: {
   v: NonNullable<Campaign["verification"]>;
   onVerify: () => void;
   verifying: boolean;
-  canVerify: boolean;
+  /** Why Re-verify can't run (no / read-only token), or null when it can. */
+  blockedReason: string | null;
   error: string | null;
 }) {
   const pct = v.targeted > 0 ? Math.round((v.resolved / v.targeted) * 100) : 0;
@@ -129,8 +112,8 @@ function VerifiedClosed({
         <button
           className="btn sm"
           onClick={onVerify}
-          disabled={verifying || !canVerify}
-          title={canVerify ? "Re-audit the target repos and refresh the count" : "Set an operate token first"}
+          disabled={verifying || blockedReason != null}
+          title={blockedReason ?? "Re-audit the target repos and refresh the count"}
         >
           <IconRefresh size={13} /> {verifying ? "Re-auditing…" : "Re-verify"}
         </button>
@@ -165,7 +148,10 @@ function VerifiedClosed({
 function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
   const { byId } = useRepos();
   const qc = useQueryClient();
-  const hasToken = useHasOperateToken();
+  // Two different gates: export/verify only need an operator-role token (they don't touch GitHub),
+  // while Apply also needs the server's bulk-edits opt-in — so each is disabled with its real reason.
+  const operate = useWriteGate("operate");
+  const gate = useWriteGate();
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ["campaign", id],
     queryFn: () => api.campaign(id),
@@ -215,12 +201,10 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
             <button
               className="btn sm"
-              disabled={!hasToken || exportEvidence.isPending}
+              disabled={!operate.ok || exportEvidence.isPending}
               onClick={() => exportEvidence.mutate()}
               title={
-                hasToken
-                  ? "Download a compliance evidence bundle (HTML + JSON + SHA-256 manifest)"
-                  : "Set an operate token first"
+                operate.reason ?? "Download a compliance evidence bundle (HTML + JSON + SHA-256 manifest)"
               }
             >
               <IconDownload size={13} /> {exportEvidence.isPending ? "Preparing…" : "Export evidence"}
@@ -251,9 +235,9 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
             {ready.length > 0 && (
               <button
                 className="btn sm primary"
-                disabled={!hasToken || apply.isPending}
+                disabled={!gate.ok || apply.isPending}
                 onClick={() => apply.mutate()}
-                title={hasToken ? `Open ${ready.length} PR(s)` : "Set an operate token first"}
+                title={gate.reason ?? `Open ${ready.length} PR(s)`}
               >
                 <IconArrowRight /> {apply.isPending ? "Opening PRs…" : `Open ${ready.length} PR${ready.length === 1 ? "" : "s"}`}
               </button>
@@ -275,7 +259,7 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
               v={data.verification}
               onVerify={() => verify.mutate()}
               verifying={verify.isPending}
-              canVerify={hasToken}
+              blockedReason={operate.reason}
               error={verify.isError ? (verify.error as Error).message : null}
             />
           )}
