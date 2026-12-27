@@ -53,7 +53,7 @@ from actionsplane.db.models import (
     WriteAuditLog,
 )
 from actionsplane.metrics.compute import percentile
-from actionsplane.models.enums import FindingType
+from actionsplane.models.enums import CampaignStatus, FindingType
 
 # Postgres caps a statement at 65,535 bind parameters; an ``IN (...)`` over a whole fleet's worth
 # of ids can approach that. Chunk id lists well under the ceiling and union the results in Python
@@ -820,6 +820,29 @@ async def list_campaigns(session: AsyncSession, *, limit: int = 100) -> list[Cam
 async def list_targets(session: AsyncSession, *, campaign_id: int) -> list[CampaignTarget]:
     stmt = select(CampaignTarget).where(CampaignTarget.campaign_id == campaign_id)
     return list((await session.scalars(stmt)).all())
+
+
+async def list_unmerged_pr_targets(session: AsyncSession) -> list[tuple[CampaignTarget, Repo]]:
+    """Targets in watched repos whose PR isn't merged yet, with their repo. Closed PRs count too:
+    they can be reopened, so merged is the only final state."""
+    stmt = (
+        select(CampaignTarget, Repo)
+        .join(Repo, Repo.id == CampaignTarget.repo_id)
+        .where(
+            CampaignTarget.status.in_(
+                [CampaignStatus.PR_OPENED.value, CampaignStatus.PR_CLOSED.value]
+            ),
+            CampaignTarget.pr_number.is_not(None),
+            Repo.watched.is_(True),
+        )
+    )
+    return [(target, repo) for target, repo in (await session.execute(stmt)).all()]
+
+
+async def set_target_status(session: AsyncSession, target_id: int, status: str) -> None:
+    await session.execute(
+        update(CampaignTarget).where(CampaignTarget.id == target_id).values(status=status)
+    )
 
 
 async def campaign_target_counts(

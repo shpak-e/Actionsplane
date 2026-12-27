@@ -35,10 +35,12 @@ from actionsplane.db.repository import (
     get_repo,
     list_repos,
     list_templates,
+    list_unmerged_pr_targets,
     prune_deliveries,
     prune_job_payloads,
     prune_run_payloads,
     record_write_audit,
+    set_target_status,
     update_binding_drift,
     upsert_advisories,
     upsert_installation,
@@ -53,7 +55,7 @@ from actionsplane.events import publish
 from actionsplane.github.client import GitHubClient
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
 from actionsplane.ingestor import events
-from actionsplane.models.enums import DriftSeverity
+from actionsplane.models.enums import CampaignStatus, DriftSeverity
 from actionsplane.notifications import Alert, dispatch_many
 from actionsplane.observability import continue_trace, setup_tracing
 from actionsplane.sync.concurrency import bounded_gather
@@ -258,9 +260,11 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
 
 
 async def reconcile(ctx: dict) -> int:
-    """Polling safety net: for each watched repo, replay recent runs via the REST API.
+    """Polling safety net: for each watched repo, replay recent runs via the REST API, then
+    refresh the status of campaign PRs that aren't merged yet.
 
-    Runs every ``poll_interval_seconds`` to recover from any dropped webhook deliveries.
+    Runs every ``poll_interval_seconds`` to recover from any dropped webhook deliveries. Campaign
+    PRs are only ever polled: the App doesn't subscribe to ``pull_request`` events.
     Upserts are idempotent, so re-ingesting an already-seen run is a no-op. Returns the
     number of runs reconciled. No-ops cleanly if the GitHub App isn't configured yet.
     Lease-guarded (single-flight across replicas) and rate-budget-gated.
@@ -318,10 +322,46 @@ async def reconcile(ctx: dict) -> int:
                 await s.commit()
             return len(runs)
 
+        async def refresh_target(target, repo, http, cache: TokenCache) -> None:
+            """Record a campaign PR that was merged, closed or reopened since the last tick."""
+            if gate.tripped:
+                return
+            gh = await client_for_installation(
+                repo.installation_id, http=http, jwt=jwt, token_cache=cache
+            )
+            pull = await gh.get_pull_request(repo.owner, repo.name, target.pr_number)
+            gate.note(gh)
+            if pull.get("merged"):
+                status = CampaignStatus.PR_MERGED
+            elif pull.get("state") == "closed":
+                status = CampaignStatus.PR_CLOSED
+            elif pull.get("state") == "open":
+                status = CampaignStatus.PR_OPENED
+            else:
+                log.warning(
+                    "unexpected PR state %r for %s/%s#%s",
+                    pull.get("state"),
+                    repo.owner,
+                    repo.name,
+                    target.pr_number,
+                )
+                return
+            if status.value == target.status:
+                return
+            async with sessionmaker() as s:
+                await set_target_status(s, target.id, status.value)
+                await s.commit()
+
         async with httpx.AsyncClient(timeout=30) as http:
             cache: TokenCache = {}
             counts = await bounded_gather(
                 [reconcile_one(r, http, cache) for r in repos],
+                limit=settings.fetch_concurrency,
+            )
+            async with sessionmaker() as session:
+                unmerged = await list_unmerged_pr_targets(session)
+            await bounded_gather(
+                [refresh_target(t, r, http, cache) for t, r in unmerged],
                 limit=settings.fetch_concurrency,
             )
         return sum(counts)

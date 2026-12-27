@@ -481,6 +481,11 @@ class GitHubClient:
         data = resp.json()
         return {"number": data["number"], "html_url": data["html_url"]}
 
+    async def get_pull_request(self, owner: str, repo: str, number: int) -> dict[str, Any]:
+        """One PR's state (ETag-cached, so polling an unchanged PR costs no rate budget)."""
+        body = await self._get_json(f"{self._repo(owner, repo)}/pulls/{int(number)}")
+        return body if isinstance(body, dict) else {}
+
     async def rerun_run(self, owner: str, repo: str, run_id: int) -> None:
         """Re-run all jobs of a workflow run. Requires the ``actions: write`` permission.
 
