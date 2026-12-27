@@ -139,6 +139,9 @@ services:
       dockerfile: deploy/Dockerfile
     environment: *app-env
     command: ["arq", "actionsplane.sync.worker.WorkerSettings"]
+    # arq exits when Redis goes away (e.g. a Redis restart) and expects a supervisor to bring it back.
+    # on-failure, not unless-stopped: the sandbox shouldn't start itself with the Docker daemon.
+    restart: on-failure
     depends_on:
       migrate:
         condition: service_completed_successfully
