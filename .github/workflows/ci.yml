@@ -75,7 +75,7 @@ jobs:
         run: npm ci
 
       - name: Typecheck
-        run: npm run lint  # tsc --noEmit
+        run: npm run lint  # tsc --noEmit, for the app and the browser tests
 
       - name: Build
         run: npm run build
@@ -98,6 +98,13 @@ jobs:
             }
             process.exit(bad);
           '
+
+      - name: Install the test browser
+        run: npx playwright install --with-deps --only-shell chromium
+
+      - name: Browser tests
+        # Runs against the dist/ built above, with every API response mocked (frontend/e2e).
+        run: npx playwright test
 
       - name: Dependency CVE scan (npm audit, non-blocking)
         # Surfaces known-vulnerable frontend deps at high+ severity. Non-blocking (|| true) —
