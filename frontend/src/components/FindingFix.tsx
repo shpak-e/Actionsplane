@@ -132,7 +132,7 @@ export function FindingFix({ finding }: { finding: Finding }) {
         aria-expanded={pos != null}
         title={info.op ? "Preview the fix, then open a pull request" : "How to fix this finding"}
       >
-        Fix{info.op ? " ▸" : ""}
+        {info.op ? "Fix ▸" : "How to fix"}
       </button>
 
       {pos != null &&

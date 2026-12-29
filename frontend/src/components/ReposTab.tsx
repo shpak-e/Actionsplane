@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { promptForToken } from "../lib/auth";
 import { useWriteGate } from "../hooks/useWriteGate";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { EmptyState, ErrorBanner, IconCheck, IconRepo, IconX, TableSkeleton } from "./ui";
 import type { Repo } from "../types";
 
@@ -10,6 +11,7 @@ export function ReposTab() {
   const qc = useQueryClient();
   const gate = useWriteGate("operate");
   const [spec, setSpec] = useState("");
+  const [removing, setRemoving] = useState<Repo | null>(null);
 
   const { data: repos = [], isLoading, isError, error } = useQuery({
     queryKey: ["allRepos"],
@@ -17,7 +19,9 @@ export function ReposTab() {
   });
 
   function refresh() {
-    for (const k of ["repos", "allRepos", "scorecard"]) qc.invalidateQueries({ queryKey: [k] });
+    return Promise.all(
+      ["repos", "allRepos", "scorecard"].map((k) => qc.invalidateQueries({ queryKey: [k] })),
+    );
   }
 
   const add = useMutation({
@@ -29,13 +33,16 @@ export function ReposTab() {
     },
     onSuccess: () => {
       setSpec("");
-      refresh();
+      void refresh();
     },
   });
 
   const remove = useMutation({
     mutationFn: (id: number) => api.removeRepo(id),
-    onSuccess: refresh,
+    onSuccess: async () => {
+      await refresh();
+      setRemoving(null);
+    },
   });
 
   const watched = repos.filter((r) => r.watched);
@@ -138,9 +145,10 @@ export function ReposTab() {
                       (r.watched ? (
                         <button
                           className="btn sm"
-                          onClick={() => remove.mutate(r.id)}
-                          disabled={remove.isPending}
-                          title="Remove from the watched fleet"
+                          onClick={() => {
+                            remove.reset();
+                            setRemoving(r);
+                          }}
                         >
                           Remove
                         </button>
@@ -160,6 +168,23 @@ export function ReposTab() {
             </tbody>
           </table>
         </div>
+      )}
+
+      {removing && (
+        <ConfirmDialog
+          title={`Remove ${removing.owner}/${removing.name}?`}
+          confirmLabel="Remove repository"
+          busyLabel="Removing…"
+          busy={remove.isPending}
+          error={remove.error}
+          onConfirm={() => remove.mutate(removing.id)}
+          onCancel={() => setRemoving(null)}
+        >
+          <p>
+            ActionsPlane stops auditing this repository and stops tracking its open campaign pull
+            requests. Nothing changes on GitHub, and you can re-add it at any time.
+          </p>
+        </ConfirmDialog>
       )}
     </section>
   );

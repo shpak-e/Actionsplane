@@ -1,12 +1,31 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
-import { onOperateTokenChange } from "./lib/auth";
+import { ApiError, isUnauthorized } from "./api";
+import { getOperateToken, onOperateTokenChange } from "./lib/auth";
 import "./styles.css";
 
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { staleTime: 10_000, refetchOnWindowFocus: false } },
+  defaultOptions: {
+    queries: {
+      staleTime: 10_000,
+      refetchOnWindowFocus: false,
+      // The server's refusals (4xx) don't change on a retry; retrying only delays the message.
+      retry: (failures, error) =>
+        !(error instanceof ApiError && error.status < 500) && failures < 3,
+    },
+  },
+  queryCache: new QueryCache({
+    // The saved token stopped working while the app was open: look the identity up again, which
+    // brings up the connect screen (App.tsx).
+    onError: (error) => {
+      const me = ["me", getOperateToken()];
+      if (isUnauthorized(error) && queryClient.getQueryState(me)?.status === "success") {
+        void queryClient.invalidateQueries({ queryKey: me }, { cancelRefetch: false });
+      }
+    },
+  }),
 });
 
 // A token change is an identity change: everything cached was fetched (and authorised) as someone

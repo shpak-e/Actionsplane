@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { promptForToken } from "../lib/auth";
 import { useIdentity } from "../hooks/useIdentity";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { EmptyState, ErrorBanner, IconCheck, IconKey, IconX, TableSkeleton } from "./ui";
 import type { ApiToken } from "../types";
 
@@ -19,9 +20,13 @@ const ROLE_BADGE: Record<string, string> = {
 
 function TokenRow({ token }: { token: ApiToken }) {
   const qc = useQueryClient();
+  const [asking, setAsking] = useState(false);
   const revoke = useMutation({
     mutationFn: () => api.deleteApiToken(token.id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["api-tokens"] }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["api-tokens"] });
+      setAsking(false);
+    },
   });
   return (
     <div className="card channel-row">
@@ -34,22 +39,31 @@ function TokenRow({ token }: { token: ApiToken }) {
         <div className="channel-dest mono subtle">
           {token.prefix}…{token.created_by ? ` · created by ${token.created_by}` : ""}
         </div>
-        {revoke.isError && (
-          <div className="toast err" style={{ marginTop: 8 }}>
-            <IconX /> {(revoke.error as Error).message}
-          </div>
-        )}
       </div>
       <div className="channel-actions">
         <button
           className="btn sm danger"
-          onClick={() => revoke.mutate()}
-          disabled={revoke.isPending}
-          title="Revoke this token"
+          onClick={() => {
+            revoke.reset();
+            setAsking(true);
+          }}
         >
-          {revoke.isPending ? "Revoking…" : "Revoke"}
+          Revoke
         </button>
       </div>
+      {asking && (
+        <ConfirmDialog
+          title={`Revoke "${token.name}"?`}
+          confirmLabel="Revoke token"
+          busyLabel="Revoking…"
+          busy={revoke.isPending}
+          error={revoke.error}
+          onConfirm={() => revoke.mutate()}
+          onCancel={() => setAsking(false)}
+        >
+          <p>Anything using this token loses access right away. This can't be undone.</p>
+        </ConfirmDialog>
+      )}
     </div>
   );
 }
@@ -66,14 +80,27 @@ export function TokensPanel() {
   const [name, setName] = useState("");
   const [newRole, setNewRole] = useState("operator");
   const [secret, setSecret] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
+  const secretRef = useRef<HTMLElement>(null);
+
+  // The token is shown only once, so never claim a copy that didn't happen. The clipboard is missing
+  // on plain-HTTP addresses other than localhost, and browsers can refuse it.
+  async function copySecret(value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopy("copied");
+    } catch {
+      if (secretRef.current) getSelection()?.selectAllChildren(secretRef.current);
+      setCopy("failed");
+    }
+  }
 
   const create = useMutation({
     mutationFn: () => api.createApiToken({ name: name.trim(), role: newRole }),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["api-tokens"] });
       setSecret(res.secret);
-      setCopied(false);
+      setCopy("idle");
       setName("");
     },
   });
@@ -152,17 +179,18 @@ export function TokensPanel() {
               <IconCheck /> Copy this token now — it won't be shown again.
             </div>
             <div className="token-secret-value">
-              <code className="mono">{secret}</code>
-              <button
-                className="btn sm"
-                onClick={() => {
-                  navigator.clipboard?.writeText(secret);
-                  setCopied(true);
-                }}
-              >
-                {copied ? "Copied" : "Copy"}
+              <code ref={secretRef} className="mono">
+                {secret}
+              </code>
+              <button className="btn sm" onClick={() => void copySecret(secret)}>
+                {copy === "copied" ? "Copied" : "Copy"}
               </button>
             </div>
+            {copy === "failed" && (
+              <p className="settings-hint" role="status">
+                Your browser blocked the copy. The token is selected, so press Ctrl+C (⌘C on a Mac).
+              </p>
+            )}
           </div>
         )}
       </div>

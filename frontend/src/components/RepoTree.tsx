@@ -119,13 +119,15 @@ export function RepoTree({
   selectedWorkflow,
   onSelectRepo,
   onSelectWorkflow,
+  onAddRepos,
 }: {
   selectedRepoId: number | null;
   selectedWorkflow: WorkflowSel;
+  onAddRepos: () => void;
   onSelectRepo: (id: number | null) => void;
   onSelectWorkflow: (repoId: number, w: WorkflowSel) => void;
 }) {
-  const { repos, isLoading } = useRepos();
+  const { repos, isLoading, isError, isSuccess } = useRepos();
 
   return (
     <aside className="sidebar">
@@ -144,9 +146,15 @@ export function RepoTree({
 
         {isLoading && <div className="skeleton skeleton-row" style={{ width: "80%" }} />}
 
-        {!isLoading && repos.length === 0 && (
-          <p className="muted" style={{ padding: "8px 10px", fontSize: 12 }}>
-            No repositories yet — add them from the <strong>Repos</strong> tab.
+        {isError && <p className="tree-note muted">Couldn’t load repositories.</p>}
+
+        {isSuccess && repos.length === 0 && (
+          <p className="tree-note muted">
+            No repositories yet. Add them in{" "}
+            <button className="link-cell" onClick={onAddRepos}>
+              Settings → Repositories
+            </button>
+            .
           </p>
         )}
 

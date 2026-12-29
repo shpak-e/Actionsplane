@@ -57,18 +57,22 @@ export function isUnconfigured(error: unknown): boolean {
   return error instanceof ApiError && error.status === 503;
 }
 
+/** True when the server wants a valid API token and didn't get one. */
+export function isUnauthorized(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401;
+}
+
 /**
  * Attach the operate token (if the user set one) as `Authorization: Bearer`. Sent on reads too:
  * when the server has a token configured it gates reads as well, so the dashboard needs it to load;
  * in tokenless "open" mode no token exists here and the header is simply omitted (review 4, NEW-3).
  */
-function authHeaders(): HeadersInit {
-  const token = getOperateToken();
+function authHeaders(token = getOperateToken()): HeadersInit {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, { headers: authHeaders() });
+async function get<T>(path: string, token?: string): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, { headers: authHeaders(token) });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
     throw new ApiError(res.status, detail?.detail || `${res.status} ${res.statusText} for ${path}`);
@@ -198,6 +202,8 @@ export const api = {
   actionRuntimes: () => get<RuntimeReport>("/deprecations/runtimes"),
   advisories: () => get<AdvisoryReport>("/advisories/watch"),
   me: () => get<Identity>("/access/me"),
+  /** Resolves if the server accepts `token`, without saving it. */
+  checkToken: (token: string) => get<Identity>("/access/me", token),
   // Minted with the normal bearer auth right before each SSE connect — see useEventStream.
   eventTicket: () => post<EventTicket>("/events/ticket"),
   apiTokens: () => get<ApiToken[]>("/access/tokens"),

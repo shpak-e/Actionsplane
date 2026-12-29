@@ -1,5 +1,5 @@
 import { test as base, expect } from "@playwright/test";
-import { responses } from "./mocks";
+import { Failure, responses } from "./mocks";
 
 const API = "/api/v1";
 
@@ -10,20 +10,30 @@ const API = "/api/v1";
  * - never reaches a real server: only the built app itself is loaded over the network;
  * - fails if the app makes a request nobody mocked, or throws an uncaught error.
  */
-export const test = base.extend<{ mocks: Record<string, unknown>; problems: string[] }>({
-  /** This test's API responses. Change an entry before `page.goto` to give the test other data. */
+export const test = base.extend<{
+  token: string;
+  mocks: Record<string, unknown>;
+  problems: string[];
+}>({
+  /** The API token saved in the browser. `test.use({ token: "" })` starts without one. */
+  token: ["e2e-token", { option: true }],
+
+  /**
+   * This test's API responses. Change an entry before `page.goto` to give the test other data. An
+   * entry can be a `Failure`, or a function of the request that returns either.
+   */
   mocks: async ({}, use) => use({ ...responses }),
 
   /** What went wrong behind the scenes so far. Anything left in here at the end fails the test. */
   problems: [
-    async ({ context, baseURL, mocks }, use) => {
+    async ({ context, baseURL, mocks, token }, use) => {
       const problems: string[] = [];
       // On the context, not the page, so that links opening a new tab are covered too.
       context.on("weberror", (e) => problems.push(`uncaught error: ${e.error().message}`));
 
-      await context.addInitScript((origin) => {
+      await context.addInitScript(({ origin, token }) => {
         if (location.origin !== origin) return; // the blank page every tab starts on
-        localStorage.setItem("actionsplane.operate_token", "e2e-token");
+        if (token) localStorage.setItem("actionsplane.operate_token", token);
         // Live updates: a stream that connects and stays open. A mocked response would end at once
         // and send the app into its reconnect loop.
         class OpenEventSource extends EventTarget {
@@ -46,7 +56,7 @@ export const test = base.extend<{ mocks: Record<string, unknown>; problems: stri
           }
         }
         Object.assign(window, { EventSource: OpenEventSource });
-      }, baseURL);
+      }, { origin: baseURL, token });
 
       await context.route("**/*", async (route) => {
         const request = route.request();
@@ -57,7 +67,11 @@ export const test = base.extend<{ mocks: Record<string, unknown>; problems: stri
         }
         const key = `${request.method()} ${url.pathname.replace(API, "")}`;
         if (url.origin === baseURL && key in mocks) {
-          return route.fulfill({ json: mocks[key] });
+          const mock = mocks[key];
+          const reply = typeof mock === "function" ? mock(request) : mock;
+          return reply instanceof Failure
+            ? route.fulfill({ status: reply.status, json: { detail: reply.detail } })
+            : route.fulfill({ json: reply });
         }
         problems.push(`request with no mock: ${request.method()} ${request.url()}`);
         return route.abort();

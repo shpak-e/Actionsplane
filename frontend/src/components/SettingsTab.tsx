@@ -1,12 +1,11 @@
-import { useState } from "react";
 import { ReposTab } from "./ReposTab";
 import { NotificationsPanel } from "./NotificationsPanel";
 import { TokensPanel } from "./TokensPanel";
 import { IconShield } from "./ui";
 
-type Section = "notifications" | "repositories" | "access" | "users";
+export type SettingsSection = "notifications" | "repositories" | "access" | "users";
 
-const SECTIONS: { id: Section; label: string; hint: string }[] = [
+const SECTIONS: { id: SettingsSection; label: string; hint: string }[] = [
   { id: "notifications", label: "Notifications", hint: "Slack, webhook & email alerts" },
   { id: "repositories", label: "Repositories", hint: "Repos ActionsPlane watches" },
   { id: "users", label: "API access", hint: "Tokens & roles" },
@@ -35,9 +34,13 @@ function Placeholder({
   );
 }
 
-export function SettingsTab({ initialSection = "notifications" }: { initialSection?: Section }) {
-  const [section, setSection] = useState<Section>(initialSection);
-
+export function SettingsTab({
+  section,
+  onSection,
+}: {
+  section: SettingsSection;
+  onSection: (section: SettingsSection) => void;
+}) {
   return (
     <section>
       <div className="content-head">
@@ -53,7 +56,7 @@ export function SettingsTab({ initialSection = "notifications" }: { initialSecti
             <button
               key={s.id}
               className={section === s.id ? "settings-nav-item active" : "settings-nav-item"}
-              onClick={() => setSection(s.id)}
+              onClick={() => onSection(s.id)}
             >
               <span className="settings-nav-label">{s.label}</span>
               <span className="settings-nav-hint">{s.hint}</span>
@@ -84,5 +87,3 @@ export function SettingsTab({ initialSection = "notifications" }: { initialSecti
     </section>
   );
 }
-
-export type { Section as SettingsSection };
