@@ -553,8 +553,8 @@ td.actions .btn, td.actions .icon-btn { margin-left: 4px; }
 
 .policy-divider { height: 1px; background: var(--border); margin: 22px 0; }
 .require-check { padding: 16px 18px; }
-.rc-form { display: flex; align-items: center; gap: 10px; }
-.rc-form .settings-input { width: 240px; margin-top: 0; }
+.rc-form { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.rc-form .settings-input { width: 240px; max-width: 100%; margin-top: 0; }
 .rc-results { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
 .rc-results li { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--border); }
 .rc-results .ct-name { color: var(--fg-muted); }
@@ -833,13 +833,14 @@ td.actions .btn, td.actions .icon-btn { margin-left: 4px; }
 .channel-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 13px 16px; }
 .channel-row.off { opacity: 0.62; }
 .channel-main { min-width: 0; flex: 1; }
-.channel-head { display: flex; align-items: center; gap: 9px; }
+.channel-head { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
 .channel-kind { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); background: var(--accent-weak); border-radius: var(--pill); padding: 2px 8px; }
 .channel-name { font-weight: 600; color: var(--fg); font-size: 13px; }
 .channel-dest { font-size: 11.5px; margin: 4px 0 8px; }
 .channel-events { display: flex; flex-wrap: wrap; gap: 5px; }
 .event-chip { font-size: 10.5px; color: var(--fg-muted); background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--pill); padding: 2px 8px; }
 .channel-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex: 0 0 auto; }
+@media (max-width: 720px) { .channel-row { flex-direction: column; } .channel-actions { justify-content: flex-start; } }
 .btn.sm.danger { color: var(--fail); border-color: var(--fail-border); }
 .btn.sm.danger:hover { background: var(--fail-bg); }
 @media (max-width: 720px) {
