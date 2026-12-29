@@ -164,7 +164,6 @@ export function SecurityTab({
               <tr>
                 <th>Severity</th>
                 {showRepo && <th>Repository</th>}
-                <th>Type</th>
                 <th>Path</th>
                 {showRef && <th>Reference</th>}
                 <th>Finding</th>
@@ -195,10 +194,14 @@ export function SecurityTab({
                         )}
                       </td>
                     )}
-                    <td className="muted">{f.finding_type.replace(/_/g, " ")}</td>
                     <td className="mono">{f.path ?? "—"}</td>
                     {showRef && <td className="mono">{f.ref ?? "—"}</td>}
-                    <td>{f.message}</td>
+                    <td>
+                      {f.message}
+                      <div className="subtle" style={{ fontSize: 11 }}>
+                        {f.finding_type.replace(/_/g, " ")}
+                      </div>
+                    </td>
                     <td className="actions">
                       <FindingFix finding={f} />
                     </td>

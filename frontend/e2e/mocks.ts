@@ -57,21 +57,21 @@ const runs: Run[] = [
   },
 ];
 
-const findings: Finding[] = [
-  {
-    id: 501,
-    repo_id: 1,
-    workflow_id: 11,
-    path: ".github/workflows/ci.yml",
-    finding_type: "unpinned_action",
-    severity: "high",
-    ref: "actions/checkout@v4",
-    message: "actions/checkout@v4 is not pinned to a commit SHA",
-    first_seen_at: "2026-01-04T00:00:00Z",
-    last_seen_at: "2026-01-05T00:00:00Z",
-    resolved_at: null,
-  },
-];
+export const finding: Finding = {
+  id: 501,
+  repo_id: 1,
+  workflow_id: 11,
+  path: ".github/workflows/ci.yml",
+  finding_type: "unpinned_action",
+  severity: "high",
+  ref: "actions/checkout@v4",
+  message: "actions/checkout@v4 is not pinned to a commit SHA",
+  first_seen_at: "2026-01-04T00:00:00Z",
+  last_seen_at: "2026-01-05T00:00:00Z",
+  resolved_at: null,
+};
+
+const findings: Finding[] = [finding];
 
 const scorecard: Scorecard = {
   repos: 2,
@@ -94,7 +94,7 @@ const drift: Binding[] = [
   },
 ];
 
-const radar: RadarReport = {
+export const radar: RadarReport = {
   as_of: "2026-01-05",
   workflows_scanned: 2,
   entries: [
@@ -251,7 +251,7 @@ const notificationChannels: NotificationChannel[] = [
   },
 ];
 
-const mode: Mode = {
+export const mode: Mode = {
   offline: false,
   live: true,
   mode: "app",

@@ -53,7 +53,7 @@ import type { Mode, Run } from "./types";
 const MODE_BADGE: Record<string, { label: string; className: string; hint: string }> = {
   app: {
     label: "App",
-    className: "mode-badge app",
+    className: "mode-badge github-app",
     hint: "Live fleet — a GitHub App is installed; runs arrive by webhook.",
   },
   offline: {

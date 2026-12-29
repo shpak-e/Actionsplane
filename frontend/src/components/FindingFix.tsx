@@ -1,9 +1,10 @@
-import { useRef, useState } from "react";
+import { type CSSProperties, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { promptForToken } from "../lib/auth";
 import { operationLabel } from "../lib/labels";
+import { placePopover } from "../lib/popover";
 import { useWriteGate } from "../hooks/useWriteGate";
 import {
   DiffBlock,
@@ -79,7 +80,7 @@ const REMEDIATION: Record<string, { title: string; steps: string; op?: string }>
  * merely opening the popover to read the guidance must not create one.
  */
 export function FindingFix({ finding }: { finding: Finding }) {
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const [pos, setPos] = useState<CSSProperties | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
   const gate = useWriteGate();
   const qc = useQueryClient();
@@ -112,19 +113,14 @@ export function FindingFix({ finding }: { finding: Finding }) {
   const diff = preview.data?.targets.find((t) => t.repo_id === finding.repo_id)?.diff_preview ?? null;
   const canApply = !!diff && !apply.data;
 
-  // Anchor a FIXED-position popover to the button so the table's overflow:hidden can't clip it.
+  // A FIXED-position popover, so the scrolling table can't clip it.
   function toggle() {
     if (pos) {
       setPos(null);
       return;
     }
     const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return;
-    const width = 420;
-    const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
-    const opensUp = r.bottom + 320 > window.innerHeight;
-    const top = opensUp ? Math.max(8, r.top - 8) : r.bottom + 6;
-    setPos({ top, left });
+    if (r) setPos(placePopover(r, 420));
   }
 
   return (
@@ -147,7 +143,7 @@ export function FindingFix({ finding }: { finding: Finding }) {
               className="fix-pop fix-pop-wide"
               role="dialog"
               aria-label="How to fix"
-              style={{ top: pos.top, left: pos.left }}
+              style={pos}
             >
               <div className="settings-label">{info.title}</div>
               <p className="settings-hint">{info.steps}</p>

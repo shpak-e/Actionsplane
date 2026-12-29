@@ -25,7 +25,8 @@ Install the browser once with `npx playwright install chromium`.
 
 They never reach a real server. Every API response comes from `e2e/mocks.ts`, and a test fails if the
 app makes a request with no mock or throws an uncaught error. To write one, import `test` and `expect`
-from `e2e/fixtures.ts`, not from Playwright.
+from `e2e/fixtures.ts`, not from Playwright. To give one test other data, change its `mocks` before
+`page.goto`.
 
 The mocks use the types in `src/types.ts`, so `npm run lint` catches a mismatch with the app. Nothing
 compares them with the Python API: when a response changes there, update `src/types.ts` and the mocks
