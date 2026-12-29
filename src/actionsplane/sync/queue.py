@@ -32,3 +32,16 @@ async def enqueue_event(event: str, payload: dict, *, job_id: str | None = None)
     """
     pool = await get_pool()
     await pool.enqueue_job("process_event", event, payload, _trace=inject_context(), _job_id=job_id)
+
+
+# How many repos campaigns may work on at once, across every worker replica. The rest of the
+# worker's slots (``max_jobs``) stay free for webhooks and sweeps.
+CAMPAIGN_LANES = 4
+
+
+async def wake_campaign_lanes(pool: ArqRedis | None = None) -> None:
+    """Make sure the worker looks at the campaign work list. A lane that is already running keeps
+    its job id, so arq drops the duplicate."""
+    pool = pool or await get_pool()
+    for lane in range(CAMPAIGN_LANES):
+        await pool.enqueue_job("campaign_lane", lane, _job_id=f"campaign-lane:{lane}")

@@ -12,6 +12,7 @@ import contextlib
 import logging
 import os
 import socket
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
@@ -19,6 +20,7 @@ from typing import Any, ClassVar
 import httpx
 from arq import Retry, cron
 from arq.connections import RedisSettings
+from arq.worker import func
 
 from actionsplane.audit.advisory_watch import advisory_rows, poll_advisories
 from actionsplane.audit.advisory_watch import scan_fleet as advisory_scan_fleet
@@ -52,13 +54,16 @@ from actionsplane.db.repository import (
 )
 from actionsplane.drift import autobind_paths, compute_drift
 from actionsplane.events import publish
+from actionsplane.executor import campaign_queue, campaigns
+from actionsplane.executor.service import pull_request_status
 from actionsplane.github.client import GitHubClient
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
 from actionsplane.ingestor import events
-from actionsplane.models.enums import CampaignStatus, DriftSeverity
+from actionsplane.models.enums import DriftSeverity
 from actionsplane.notifications import Alert, dispatch_many
 from actionsplane.observability import continue_trace, setup_tracing
 from actionsplane.sync.concurrency import bounded_gather
+from actionsplane.sync.queue import wake_campaign_lanes
 
 log = logging.getLogger(__name__)
 
@@ -331,13 +336,8 @@ async def reconcile(ctx: dict) -> int:
             )
             pull = await gh.get_pull_request(repo.owner, repo.name, target.pr_number)
             gate.note(gh)
-            if pull.get("merged"):
-                status = CampaignStatus.PR_MERGED
-            elif pull.get("state") == "closed":
-                status = CampaignStatus.PR_CLOSED
-            elif pull.get("state") == "open":
-                status = CampaignStatus.PR_OPENED
-            else:
+            status = pull_request_status(pull)
+            if status is None:
                 log.warning(
                     "unexpected PR state %r for %s/%s#%s",
                     pull.get("state"),
@@ -628,6 +628,31 @@ async def advisory_watch_sweep(ctx: dict) -> int:
     return sent
 
 
+# A lane stops taking new repos after this long; the pump starts it again within a minute.
+_LANE_BUDGET = 300  # seconds
+
+
+async def campaign_lane(ctx: dict, lane: int) -> int:
+    """Work through campaign repos one at a time until none is due. Returns how many it did."""
+    started, done, tokens = time.monotonic(), 0, {}
+    async with campaigns.github_http() as http:
+        while time.monotonic() - started < _LANE_BUDGET and await campaigns.run_next(
+            ctx["redis"], http, tokens
+        ):
+            done += 1
+    return done
+
+
+async def campaign_pump(ctx: dict) -> bool:
+    """Every minute: start the lanes if a campaign has work that is due."""
+    async with get_sessionmaker()() as session:
+        await campaign_queue.requeue_abandoned(session)
+        due = await campaign_queue.has_due_work(session)
+    if due:
+        await wake_campaign_lanes(ctx["redis"])
+    return due
+
+
 async def _on_startup(ctx: dict) -> None:
     """Configure tracing once when the arq worker boots (so worker spans export too)."""
     setup_tracing("actionsplane-worker")
@@ -637,8 +662,19 @@ class WorkerSettings:
     """arq worker entrypoint: ``arq actionsplane.sync.worker.WorkerSettings``."""
 
     on_startup: ClassVar = _on_startup
-    functions: ClassVar[list] = [process_event, audit_repo_task]
+    functions: ClassVar[list] = [
+        process_event,
+        audit_repo_task,
+        # keep_result=0: arq refuses a job id whose result is still stored, which would stop a lane
+        # from being started again for an hour.
+        func(
+            campaign_lane,
+            keep_result=0,
+            timeout=_LANE_BUDGET + campaigns.TARGET_TIMEOUT + 60,
+        ),
+    ]
     cron_jobs: ClassVar[list] = [
+        cron(campaign_pump, minute=set(range(60))),  # every minute: due campaign work
         cron(reconcile, minute=set(range(0, 60, 5))),  # every 5 min
         # minute={0} is load-bearing: arq treats an omitted minute as "every minute", so without
         # it the fleet audit re-fired 60x per window (review 2026-11, P0 #1).

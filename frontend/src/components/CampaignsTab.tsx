@@ -1,17 +1,19 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
+import { useCampaign, useCampaignAction, useTargetDiff } from "../hooks/useCampaign";
 import { useRepos } from "../hooks/useRepos";
 import { useWriteGate } from "../hooks/useWriteGate";
 import { relativeTime } from "../lib/format";
-import { operationLabel } from "../lib/labels";
+import { isRunning, plural, tally } from "../lib/campaign";
+import { campaignStatusLabel, operationLabel, targetStatusLabel } from "../lib/labels";
+import { CampaignProgress } from "./CampaignProgress";
 import {
   DiffBlock,
   EmptyState,
   ErrorBanner,
   ExternalLink,
   IconArrowRight,
-  IconCheck,
   IconDownload,
   IconExternal,
   IconLayers,
@@ -24,30 +26,23 @@ import type { Campaign, CampaignTarget } from "../types";
 /** Map a campaign/target status onto an existing badge palette class. */
 function statusClass(status: string): string {
   if (["applied", "dry-run-ok", "pr-opened", "pr-merged"].includes(status)) return "ok";
-  if (status === "error" || status === "failed") return "fail";
-  if (["pending", "dry-run", "pr-closed"].includes(status)) return "neutral";
+  if (status === "failed" || status === "conflict") return "fail";
+  if (["queued", "stopped", "pr-closed"].includes(status)) return "neutral";
   return "running";
 }
 
-/** Human-readable label for a raw campaign/target status string (no more "dry-run-ok"). */
-const STATUS_LABEL: Record<string, string> = {
-  "dry-run-ok": "Ready",
-  "dry-run": "Previewing",
-  "pr-opened": "PR opened",
-  "pr-merged": "PR merged",
-  "pr-closed": "PR closed",
-  applied: "Applied",
-  pending: "Pending",
-  error: "Error",
-  failed: "Failed",
-};
-function statusLabel(status: string): string {
-  return STATUS_LABEL[status] ?? status.replace(/-/g, " ");
-}
-
-function TargetRow({ target, repoName }: { target: CampaignTarget; repoName: string }) {
+function TargetRow({
+  campaignId,
+  target,
+  repoName,
+}: {
+  campaignId: number;
+  target: CampaignTarget;
+  repoName: string;
+}) {
   const [open, setOpen] = useState(false);
-  const hasDiff = !!target.diff_preview;
+  const hasDiff = target.has_diff;
+  const diff = useTargetDiff(campaignId, target.id, open && hasDiff);
   return (
     <div className="campaign-target">
       <button
@@ -68,13 +63,17 @@ function TargetRow({ target, repoName }: { target: CampaignTarget; repoName: str
             </span>
           ) : hasDiff ? (
             <span className="ct-ok mono">{open ? "hide diff" : "view diff"}</span>
-          ) : (
+          ) : target.status === "dry-run-ok" ? (
             <span className="subtle mono">no change</span>
-          )}
-          <span className={`badge ${statusClass(target.status)}`}>{statusLabel(target.status)}</span>
+          ) : null}
+          <span className={`badge ${statusClass(target.status)}`}>
+            {targetStatusLabel(target.status)}
+          </span>
         </span>
       </button>
-      {open && hasDiff && <DiffBlock text={target.diff_preview!} />}
+      {open && hasDiff && diff.data && <DiffBlock text={diff.data} />}
+      {open && hasDiff && diff.isPending && <p className="settings-hint ct-note">Loading the diff…</p>}
+      {open && hasDiff && diff.isError && <ErrorBanner error={diff.error} />}
     </div>
   );
 }
@@ -154,19 +153,10 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
   // while Apply also needs the server's bulk-edits opt-in — so each is disabled with its real reason.
   const operate = useWriteGate("operate");
   const gate = useWriteGate();
-  const { data, isLoading, isError, error } = useQuery({
-    queryKey: ["campaign", id],
-    queryFn: () => api.campaign(id),
-  });
-
-  const apply = useMutation({
-    mutationFn: () => api.applyCampaign(id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["campaign", id] });
-      qc.invalidateQueries({ queryKey: ["campaigns"] });
-      for (const k of ["findings", "scorecard", "drift"]) qc.invalidateQueries({ queryKey: [k] });
-    },
-  });
+  const { data, isLoading, isError, error } = useCampaign(id);
+  const apply = useCampaignAction(() => api.applyCampaign(id));
+  const retry = useCampaignAction(() => api.retryCampaign(id));
+  const stop = useCampaignAction(() => api.stopCampaign(id));
 
   const verify = useMutation({
     mutationFn: () => api.verifyCampaign(id),
@@ -180,9 +170,13 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
   const exportEvidence = useMutation({ mutationFn: () => api.exportCampaignEvidence(id) });
 
   const targets = data?.targets ?? [];
-  const ready = targets.filter((t) => t.status === "dry-run-ok" && t.diff_preview && !t.pr_url);
-  const opened = targets.filter((t) => t.pr_url);
-  const merged = targets.filter((t) => t.status === "pr-merged");
+  const t = data && tally(data);
+  const merged = targets.filter((x) => x.status === "pr-merged").length;
+  const again = t ? t.previewFailed + t.prFailed + t.neverPreviewed : 0;
+  // Previewing again writes nothing, so only a failed PR needs the bulk-edits opt-in.
+  const retryGate = t?.prFailed ? gate : operate;
+  const asking = apply.isPending || retry.isPending || stop.isPending;
+  const failedAsk = [apply, retry, stop].find((action) => action.isError);
 
   return (
     <section className="drift-page">
@@ -215,7 +209,7 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
             <span className="subtle mono" style={{ fontSize: 11 }}>
               {relativeTime(data.created_at)}
             </span>
-            <span className={`badge ${statusClass(data.status)}`}>{statusLabel(data.status)}</span>
+            <span className={`badge ${statusClass(data.status)}`}>{campaignStatusLabel(data.status)}</span>
           </div>
         )}
       </div>
@@ -225,36 +219,59 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
         </div>
       )}
 
-      {isError ? (
+      {isError && !data ? (
         <ErrorBanner error={error} />
-      ) : isLoading || !data ? (
+      ) : isLoading || !data || !t ? (
         <TableSkeleton rows={6} />
       ) : (
         <>
           <div className="campaign-detail-bar">
             <span className="muted">
-              {ready.length} ready · {opened.length} PR{opened.length === 1 ? "" : "s"} opened
-              {merged.length > 0 && ` · ${merged.length} merged`}
+              {t.ready} ready · {plural(t.opened, "PR")} opened
+              {merged > 0 && ` · ${merged} merged`}
             </span>
-            {ready.length > 0 && (
-              <button
-                className="btn sm primary"
-                disabled={!gate.ok || apply.isPending}
-                onClick={() => apply.mutate()}
-                title={gate.reason ?? `Open ${ready.length} PR(s)`}
-              >
-                <IconArrowRight /> {apply.isPending ? "Opening PRs…" : `Open ${ready.length} PR${ready.length === 1 ? "" : "s"}`}
-              </button>
-            )}
-          </div>
-          {apply.isError && (
-            <div className="toast err">
-              <IconX /> {(apply.error as Error).message}
+            <div className="campaign-actions">
+              {t.waiting > 0 && (
+                <button
+                  className="btn sm"
+                  disabled={!operate.ok || asking}
+                  onClick={() => stop.mutate(undefined)}
+                  title={operate.reason ?? "Skip the repos that are still waiting. PRs that are already open stay open."}
+                >
+                  Stop
+                </button>
+              )}
+              {again > 0 && !t.active && (
+                <button
+                  className="btn sm"
+                  disabled={!retryGate.ok || asking}
+                  onClick={() => retry.mutate(undefined)}
+                  title={retryGate.reason ?? "Try these repos again, from the step that failed"}
+                >
+                  <IconRefresh size={13} />{" "}
+                  {t.neverPreviewed ? `Try ${plural(again, "repo")} again` : `Retry ${again} failed`}
+                </button>
+              )}
+              {t.ready > 0 && t.previewing === 0 && (
+                <button
+                  className="btn sm primary"
+                  disabled={!gate.ok || asking}
+                  onClick={() => apply.mutate(undefined)}
+                  title={gate.reason ?? undefined}
+                >
+                  <IconArrowRight /> Open {plural(t.ready, "PR")}
+                </button>
+              )}
             </div>
-          )}
-          {apply.data && (
-            <div className="toast ok">
-              <IconCheck /> Opened {apply.data.targets.filter((t) => t.pr_url).length} PR(s).
+          </div>
+          <CampaignProgress
+            campaign={data}
+            stale={isError}
+            hint="You can close this page, it keeps going."
+          />
+          {failedAsk && (
+            <div className="toast err" role="alert">
+              <IconX /> {failedAsk.error?.message}
             </div>
           )}
 
@@ -269,10 +286,10 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
           )}
 
           <div className="campaign-target-list">
-            {targets.map((t) => {
-              const repo = byId.get(t.repo_id);
-              const nm = repo ? `${repo.owner}/${repo.name}` : `#${t.repo_id}`;
-              return <TargetRow key={t.id} target={t} repoName={nm} />;
+            {targets.map((x) => {
+              const repo = byId.get(x.repo_id);
+              const nm = repo ? `${repo.owner}/${repo.name}` : `#${x.repo_id}`;
+              return <TargetRow key={x.id} campaignId={id} target={x} repoName={nm} />;
             })}
           </div>
         </>
@@ -286,6 +303,7 @@ export function CampaignsTab() {
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ["campaigns"],
     queryFn: api.campaigns,
+    refetchInterval: ({ state }) => (state.data?.some((c) => isRunning(c.status)) ? 5_000 : false),
   });
 
   if (selected != null) {
@@ -311,7 +329,7 @@ export function CampaignsTab() {
         )}
       </div>
 
-      {isError ? (
+      {isError && !data ? (
         <ErrorBanner error={error} />
       ) : isLoading ? (
         <TableSkeleton />
@@ -358,7 +376,7 @@ export function CampaignsTab() {
                     )}
                   </td>
                   <td>
-                    <span className={`badge ${statusClass(c.status)}`}>{statusLabel(c.status)}</span>
+                    <span className={`badge ${statusClass(c.status)}`}>{campaignStatusLabel(c.status)}</span>
                   </td>
                   <td className="muted">{relativeTime(c.created_at)}</td>
                 </tr>

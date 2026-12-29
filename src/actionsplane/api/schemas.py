@@ -496,7 +496,9 @@ class CampaignTargetOut(BaseModel):
     pr_number: int | None
     pr_url: str | None
     diff_preview: str | None
+    has_diff: bool  # true even when the diff itself was left out
     error: str | None
+    retry_at: datetime | None = None  # set while a waiting repo is held back by GitHub's rate limit
 
 
 class CampaignRepoProgress(BaseModel):

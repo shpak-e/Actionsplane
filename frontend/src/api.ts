@@ -8,6 +8,7 @@ import type {
   BranchProtectionReport,
   Campaign,
   CampaignSummary,
+  CampaignTarget,
   DirectPushReport,
   DriftDetail,
   EventTicket,
@@ -187,8 +188,14 @@ export const api = {
     params?: Record<string, unknown> | null;
   }) => post<Campaign>("/campaigns", body),
   campaigns: () => get<CampaignSummary[]>("/campaigns"),
-  campaign: (id: number) => get<Campaign>(`/campaigns/${id}`),
+  // Without diffs, because it is polled while a campaign runs. campaignTarget has a repo's diff.
+  campaign: (id: number) => get<Campaign>(`/campaigns/${id}?diffs=false`),
+  campaignTarget: (id: number, targetId: number) =>
+    get<CampaignTarget>(`/campaigns/${id}/targets/${targetId}`),
+  // These answer at once; the work happens in the background (see useCampaign).
   applyCampaign: (id: number) => post<Campaign>(`/campaigns/${id}/apply`),
+  retryCampaign: (id: number) => post<Campaign>(`/campaigns/${id}/retry`),
+  stopCampaign: (id: number) => post<Campaign>(`/campaigns/${id}/stop`),
   verifyCampaign: (id: number) => post<Campaign>(`/campaigns/${id}/verify`),
   exportCampaignEvidence: (id: number) =>
     download(`/campaigns/${id}/export`, `campaign-${id}-evidence.zip`),

@@ -178,5 +178,9 @@ helm upgrade actionsplane deploy/helm/actionsplane --reuse-values \
 - **Redis auth** required; **Ingress TLS** on by default (cert-manager assumed).
 - **Bulk edits stay disabled** until you set both `ACTIONSPLANE_BULK_EDITS_ENABLED=true` and an
   `ACTIONSPLANE_API_TOKEN` — apply is fail-closed without the token.
+- **Campaigns need the worker.** The API only records a preview or apply; the worker does it, so it needs the same
+  GitHub App and `ACTIONSPLANE_BULK_EDITS_ENABLED` settings as the API. It opens about 140 PRs an hour at most, to
+  stay under GitHub's limit on creating content. After a normal restart it carries on at once; if it was killed,
+  repos it was working on are picked up again after about 15 minutes.
 - The **worker runs a single replica** on purpose: its arq cron sweeps must not be double-scheduled.
   `api`/`ingestor`/`frontend` scale horizontally.

@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import type { Campaign, DriftDetail, Finding, Mode } from "../src/types";
+import { target } from "./campaignServer";
 import { expect, test } from "./fixtures";
 import { finding, mode, radar } from "./mocks";
 
@@ -37,7 +38,7 @@ const preview: Campaign = {
   status: "dry-run-ok",
   created_at: "2026-01-05T00:00:00Z",
   targets: [
-    { id: 1, repo_id: 1, status: "dry-run-ok", pr_number: null, pr_url: null, diff_preview: longDiff, error: null },
+    target({ id: 1, status: "dry-run-ok", diff_preview: longDiff, has_diff: true }),
   ],
   verification: null,
 };
@@ -64,6 +65,7 @@ function cutOff(page: Page): Promise<string[]> {
 test.beforeEach(({ mocks }) => {
   mocks["GET /findings"] = { items: manyFindings, total: manyFindings.length };
   mocks["POST /campaigns"] = preview;
+  mocks["GET /campaigns/70/targets/1"] = preview.targets[0];
 });
 
 for (const viewport of LAPTOPS) {
@@ -207,9 +209,9 @@ for (const width of [390, 768, 1280]) {
 
     await page.getByTitle(/^Campaigns —/).click();
     await page.getByRole("cell", { name: "Pin all actions" }).click();
-    const target = page.locator(".campaign-target");
-    await expect(target.getByText("demo-org/payments-api", { exact: true })).toBeInViewport({ ratio: 1 });
-    await expect(target.locator(".badge")).toBeInViewport({ ratio: 1 });
+    const repo = page.locator(".campaign-target");
+    await expect(repo.getByText("demo-org/payments-api", { exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(repo.locator(".badge")).toBeInViewport({ ratio: 1 });
     expect.soft(await cutOff(page), "campaign detail").toEqual([]);
   });
 }

@@ -51,11 +51,29 @@ class DriftSeverity(StrEnum):
     STRUCTURAL_DRIFT = "structural"  # jobs/steps added or removed
 
 
-class CampaignStatus(StrEnum):
-    PENDING = "pending"
-    DRY_RUN_OK = "dry-run-ok"
+class TargetStatus(StrEnum):
+    """Where one repo of a campaign stands. ``executor/campaign_queue.py`` moves it, except for the
+    PR's own fate (merged, closed, reopened), which the reconcile sweep records."""
+
+    PENDING = "pending"  # waiting for its preview
+    PREVIEWING = "previewing"
+    DRY_RUN_OK = "dry-run-ok"  # previewed; a person decides what happens next
+    QUEUED = "queued"  # waiting for its PR to be opened
+    OPENING = "opening"
     PR_OPENED = "pr-opened"
     PR_MERGED = "pr-merged"
     PR_CLOSED = "pr-closed"
-    CONFLICT = "conflict"
-    FAILED = "failed"
+    FAILED = "failed"  # the preview failed
+    CONFLICT = "conflict"  # the PR couldn't be opened
+    STOPPED = "stopped"  # was waiting when someone pressed Stop
+
+
+class CampaignStatus(StrEnum):
+    """A campaign's own state, worked out from its targets."""
+
+    PENDING = "pending"  # previews are still running
+    DRY_RUN_OK = "dry-run-ok"
+    APPLYING = "applying"
+    APPLIED = "applied"
+    STOPPED = "stopped"
+    FAILED = "failed"  # every repo failed

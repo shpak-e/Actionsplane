@@ -669,6 +669,10 @@ td.actions .btn, td.actions .icon-btn { margin-left: 4px; }
 
 /* ---------- campaigns tab ---------- */
 .campaign-detail-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 10px; font-size: 12.5px; }
+.campaign-progress { display: flex; flex-direction: column; gap: 6px; }
+.campaign-progress .cp-label { font-size: 12.5px; color: var(--fg); font-variant-numeric: tabular-nums; }
+.campaign-progress .verified-bar { margin-top: 0; }
+.campaign-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .campaign-target-list { display: flex; flex-direction: column; gap: 8px; }
 .campaign-target { border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); overflow: hidden; }
 .campaign-target .ct-head { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; background: none; border: none; text-align: left; color: inherit; font: inherit; }
@@ -677,6 +681,7 @@ td.actions .btn, td.actions .icon-btn { margin-left: 4px; }
 .campaign-target .ct-right { display: flex; align-items: center; gap: 12px; flex: 0 0 auto; }
 .campaign-target .ct-ok { color: var(--ok); }
 .campaign-target .ct-err { color: var(--fail); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.campaign-target .ct-note { padding: 8px 12px; border-top: 1px solid var(--border); }
 .campaign-target .diff { max-height: 340px; border-top: 1px solid var(--border); }
 .campaign-target .diff-line { padding-left: 8px; }
 

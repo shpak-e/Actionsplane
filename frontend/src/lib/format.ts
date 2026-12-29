@@ -20,6 +20,10 @@ export function relativeTime(iso: string | null | undefined): string {
   return new Date(iso).toLocaleDateString();
 }
 
+export function clockTime(when: Date): string {
+  return when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 export function duration(start: string | null, end: string | null): string {
   if (!start || !end) return "—";
   const s = (new Date(end).getTime() - new Date(start).getTime()) / 1000;

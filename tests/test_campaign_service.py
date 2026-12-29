@@ -80,6 +80,7 @@ async def test_open_pr_flow():
             "infra",
             edits,
             base_branch="main",
+            branch="actionsplane/pin-shas-1",
             operation_id="pin-shas-1",
             rationale="Pin actions to SHAs.",
         )

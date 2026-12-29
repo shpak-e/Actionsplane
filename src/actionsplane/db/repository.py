@@ -53,7 +53,7 @@ from actionsplane.db.models import (
     WriteAuditLog,
 )
 from actionsplane.metrics.compute import percentile
-from actionsplane.models.enums import CampaignStatus, FindingType
+from actionsplane.models.enums import FindingType, TargetStatus
 
 # Postgres caps a statement at 65,535 bind parameters; an ``IN (...)`` over a whole fleet's worth
 # of ids can approach that. Chunk id lists well under the ceiling and union the results in Python
@@ -829,9 +829,7 @@ async def list_unmerged_pr_targets(session: AsyncSession) -> list[tuple[Campaign
         select(CampaignTarget, Repo)
         .join(Repo, Repo.id == CampaignTarget.repo_id)
         .where(
-            CampaignTarget.status.in_(
-                [CampaignStatus.PR_OPENED.value, CampaignStatus.PR_CLOSED.value]
-            ),
+            CampaignTarget.status.in_([TargetStatus.PR_OPENED.value, TargetStatus.PR_CLOSED.value]),
             CampaignTarget.pr_number.is_not(None),
             Repo.watched.is_(True),
         )

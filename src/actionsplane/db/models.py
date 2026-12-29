@@ -14,6 +14,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -172,6 +173,8 @@ class Campaign(Base):
 
 class CampaignTarget(Base):
     __tablename__ = "campaign_targets"
+    # The worker looks for due targets every minute, across all campaigns.
+    __table_args__ = (Index("ix_campaign_targets_status", "status", "campaign_id"),)
 
     id: Mapped[int] = mapped_column(
         BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
@@ -183,6 +186,9 @@ class CampaignTarget(Base):
     pr_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     diff_preview: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # While waiting: not before this time (GitHub's rate limit). While running: when to assume the
+    # worker died and hand the repo to another one.
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class CampaignFinding(Base):
