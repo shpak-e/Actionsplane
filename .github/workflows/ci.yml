@@ -182,6 +182,12 @@ jobs:
           uv run alembic downgrade -1
           uv run alembic upgrade head
 
+      # Row locks do nothing on the sqlite the other tests use.
+      - name: Campaign locking on Postgres
+        run: uv run pytest tests/test_campaign_locking.py -q
+        env:
+          ACTIONSPLANE_TEST_POSTGRES_URL: ${{ env.ACTIONSPLANE_DATABASE_URL }}
+
   security:
     name: security
     runs-on: ubuntu-24.04

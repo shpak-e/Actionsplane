@@ -111,18 +111,19 @@ async def _still_claimed(session: AsyncSession, target: CampaignTarget) -> bool:
 
 async def finish(
     session: AsyncSession, campaign: Campaign, target: CampaignTarget, **outcome
-) -> None:
-    """Record how a claimed target ended. The caller holds the campaign lock and commits.
+) -> bool:
+    """Record how a claimed target ended. The caller holds the campaign lock and commits, and tells
+    the operators if this returns True: a round of PRs is done.
 
     A PR is recorded no matter what, because it exists. Anything else only counts while the claim
     does.
     """
     if "pr_url" not in outcome and not await _still_claimed(session, target):
         log.warning("campaign %s, repo %s: result came too late", campaign.id, target.repo_id)
-        return
+        return False
     cleared = {"error": None, "retry_at": None, "interruptions": 0}
     await _set(session, [target.id], **{**cleared, **outcome})
-    await _refresh_status(session, campaign)
+    return await _refresh_status(session, campaign)
 
 
 async def release(
@@ -148,8 +149,10 @@ async def release(
     await session.commit()
 
 
-async def requeue_abandoned(session: AsyncSession) -> None:
-    """Put back targets whose worker died: still marked as running after their claim ran out."""
+async def requeue_abandoned(session: AsyncSession) -> list[Campaign]:
+    """Put back targets whose worker died: still marked as running after their claim ran out.
+    Returns the campaigns whose round of PRs ended because their last repo was given up on."""
+    done = []
     stmt = (
         select(CampaignTarget)
         .where(CampaignTarget.status.in_([r.value for r in WAITING]), _due())
@@ -167,14 +170,17 @@ async def requeue_abandoned(session: AsyncSession) -> None:
             await release(session, target, interruptions=times)
             continue
         preview = target.status == TargetStatus.PREVIEWING.value
-        await finish(
+        campaign = await lock_campaign(session, target.campaign_id)
+        if await finish(
             session,
-            await lock_campaign(session, target.campaign_id),
+            campaign,
             target,
             status=(TargetStatus.FAILED if preview else TargetStatus.CONFLICT).value,
             error=f"the background worker stopped {times} times while working on this repo",
-        )
+        ):
+            done.append(campaign)
         await session.commit()
+    return done
 
 
 async def hold_installation(
@@ -259,6 +265,8 @@ async def _restart(
         return
     await _set(session, ids, status=status.value, error=None, retry_at=None)
     campaign.status = CampaignStatus.PENDING.value  # no longer stopped
+    if status == TargetStatus.QUEUED:
+        campaign.opening_prs = True
     await _refresh_status(session, campaign)
 
 
@@ -276,16 +284,21 @@ async def _set(session: AsyncSession, ids: list[int], **values) -> None:
     )
 
 
-async def _refresh_status(session: AsyncSession, campaign: Campaign) -> None:
-    """Work the campaign's status out from its targets."""
+async def _refresh_status(session: AsyncSession, campaign: Campaign) -> bool:
+    """Work the campaign's status out from its targets. True if that ends a round of PRs."""
     stmt = select(CampaignTarget.status).where(CampaignTarget.campaign_id == campaign.id).distinct()
-    campaign.status = _overall(set(await session.scalars(stmt)), campaign.status).value
+    targets = set(await session.scalars(stmt))
+    campaign.status = _overall(targets, campaign).value
+    if not campaign.opening_prs or targets & {*RUNNING, *WAITING}:
+        return False
+    campaign.opening_prs = False
+    return campaign.status in (CampaignStatus.APPLIED.value, CampaignStatus.FAILED.value)
 
 
-def _overall(targets: set[str], current: str) -> CampaignStatus:
+def _overall(targets: set[str], campaign: Campaign) -> CampaignStatus:
     opening = targets & {TargetStatus.QUEUED, TargetStatus.OPENING}
     previewing = targets & {TargetStatus.PENDING, TargetStatus.PREVIEWING}
-    if (opening or previewing) and current == CampaignStatus.STOPPED:
+    if (opening or previewing) and campaign.status == CampaignStatus.STOPPED:
         return CampaignStatus.STOPPED  # finishing the repos that were already running
     if opening:
         return CampaignStatus.APPLYING
@@ -296,7 +309,6 @@ def _overall(targets: set[str], current: str) -> CampaignStatus:
     if targets and targets <= {TargetStatus.FAILED, TargetStatus.CONFLICT}:
         return CampaignStatus.FAILED
     if targets <= {TargetStatus.DRY_RUN_OK, TargetStatus.FAILED}:
-        # Applying, and every repo turned out to be fixed already.
-        applied = current == CampaignStatus.APPLYING
-        return CampaignStatus.APPLIED if applied else CampaignStatus.DRY_RUN_OK
+        # If PRs were asked for, every repo turned out to be fixed already.
+        return CampaignStatus.APPLIED if campaign.opening_prs else CampaignStatus.DRY_RUN_OK
     return CampaignStatus.APPLIED

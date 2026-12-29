@@ -19,6 +19,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -169,6 +170,8 @@ class Campaign(Base):
     created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(32), default="pending")
+    # Someone asked for PRs, and the worker isn't done with that round yet.
+    opening_prs: Mapped[bool] = mapped_column(default=False, server_default=false())
 
 
 class CampaignTarget(Base):

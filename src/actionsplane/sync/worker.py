@@ -649,10 +649,12 @@ async def campaign_pump(ctx: dict) -> bool:
     that is due."""
     async with get_sessionmaker()() as session:
         await beat_worker_heartbeat(session)
-        await campaign_queue.requeue_abandoned(session)
+        finished = await campaign_queue.requeue_abandoned(session)
         due = await campaign_queue.has_due_work(session)
     if due:
         await wake_campaign_lanes(ctx["redis"])
+    for campaign in finished:
+        await campaigns.alert_done(campaign)
     return due
 
 

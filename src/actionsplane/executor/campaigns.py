@@ -29,7 +29,7 @@ from actionsplane.executor import campaign_queue, pacing
 from actionsplane.executor.service import dry_run_repo, open_pr_for_edits, pull_request_status
 from actionsplane.github.client import GitHubClient, rate_limited_until
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
-from actionsplane.models.enums import CampaignStatus, TargetStatus
+from actionsplane.models.enums import TargetStatus
 from actionsplane.notifications import dispatch_once
 
 log = logging.getLogger(__name__)
@@ -61,7 +61,11 @@ def _reason(exc: Exception) -> str:
             body = exc.response.json()
             message = body.get("message") or "no details"
             # "Validation Failed" on its own says nothing; the errors say what was wrong.
-            errors = [e["message"] for e in body.get("errors") or [] if e.get("message")]
+            errors = [
+                text
+                for e in body.get("errors") or []
+                if (text := e.get("message") if isinstance(e, dict) else str(e))
+            ]
         except (ValueError, AttributeError, TypeError):
             message, errors = "no details", []
         details = f" ({'; '.join(errors)})" if errors else ""
@@ -136,7 +140,7 @@ async def run_next(redis: ArqRedis, http: httpx.AsyncClient, tokens: TokenCache)
             finished = await _record(target, status=failed.value, error=_reason(exc))
     # Outside the try: this repo is done, whatever happens to the alert.
     if finished is not None:
-        await _alert_done(finished)
+        await alert_done(finished)
     return True
 
 
@@ -172,8 +176,11 @@ async def _client(http: httpx.AsyncClient, tokens: TokenCache, repo: Repo) -> Gi
     return gh
 
 
-async def _preview(http: httpx.AsyncClient, tokens: TokenCache, target: CampaignTarget) -> None:
-    """Work out one repo's diff and store it. Never writes to GitHub."""
+async def _preview(
+    http: httpx.AsyncClient, tokens: TokenCache, target: CampaignTarget
+) -> Campaign | None:
+    """Work out one repo's diff and store it. Never writes to GitHub. Returns the campaign if that
+    ended a round of PRs (a retry can run previews and PRs side by side)."""
     campaign, repo = await _load(target)
     gh = await _client(http, tokens, repo)
     known = _load_resolved(campaign)
@@ -194,7 +201,7 @@ async def _preview(http: httpx.AsyncClient, tokens: TokenCache, target: Campaign
             if any(known[ref] != sha for ref, sha in resolved.items()):
                 continue
             campaign.params = {**(campaign.params or {}), "resolved": _dump_resolved(known)}
-            await campaign_queue.finish(
+            done = await campaign_queue.finish(
                 session,
                 campaign,
                 target,
@@ -202,7 +209,7 @@ async def _preview(http: httpx.AsyncClient, tokens: TokenCache, target: Campaign
                 diff_preview="\n".join(e.diff for e in edits) or None,
             )
             await session.commit()
-            return
+            return campaign if done else None
 
 
 def _created_at(campaign: Campaign) -> datetime:
@@ -234,7 +241,7 @@ async def _open_pr(
     http: httpx.AsyncClient, tokens: TokenCache, target: CampaignTarget
 ) -> Campaign | None:
     """Open one repo's PR, continuing from wherever an earlier attempt got to. Returns the campaign
-    if this was its last repo."""
+    if that ended its round of PRs."""
     campaign, repo = await _load(target)
     # Checked again here: a campaign can wait for hours after someone pressed the button.
     # The worker has settings of its own, so say whose they are.
@@ -283,15 +290,10 @@ async def _open_pr(
 async def _record(
     target: CampaignTarget, *, pr: tuple[str, str] | None = None, **outcome
 ) -> Campaign | None:
-    """Store how a repo ended. Returns the campaign if that was its last one."""
+    """Store how a repo ended. Returns the campaign if that ended its round of PRs."""
     async with get_sessionmaker()() as session:
         campaign = await campaign_queue.lock_campaign(session, target.campaign_id)
-        # Stopped counts: the repo that was running when someone pressed Stop still gets finished.
-        was_running = campaign.status in (
-            CampaignStatus.APPLYING.value,
-            CampaignStatus.STOPPED.value,
-        )
-        await campaign_queue.finish(session, campaign, target, **outcome)
+        done = await campaign_queue.finish(session, campaign, target, **outcome)
         if pr is not None:
             repo, url = pr
             await record_write_audit(
@@ -302,11 +304,10 @@ async def _record(
                 detail={"campaign": campaign.id, "pr_url": url},
             )
         await session.commit()
-        done = campaign.status in (CampaignStatus.APPLIED.value, CampaignStatus.FAILED.value)
-        return campaign if was_running and done else None
+        return campaign if done else None
 
 
-async def _alert_done(campaign: Campaign) -> None:
+async def alert_done(campaign: Campaign) -> None:
     """Tell the operators a campaign finished. A failure here is logged, never raised."""
     try:
         async with get_sessionmaker()() as session:

@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { campaignServer, target } from "./campaignServer";
 import { expect, test } from "./fixtures";
+import type { SimulationReport } from "../src/types";
 import { Failure } from "./mocks";
 
 /*
@@ -142,6 +143,15 @@ test.describe("campaign page", () => {
     await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
   });
 
+  test("a stopped campaign is followed until its last PR is open", async ({ page, mocks }) => {
+    const waiting = target({ id: 2, repo_id: 2, status: "stopped", has_diff: true });
+    const server = campaignServer(mocks, "stopped", [target({ status: "opening", has_diff: true }), waiting]);
+    await openCampaign(page);
+    await expect(page.getByText("view diff").first()).toBeVisible();
+    server.now("stopped", [target(opened(11)), waiting]);
+    await expect(page.getByRole("link", { name: "PR #11" })).toBeVisible();
+  });
+
   test("Retry failed tries only the failed repos again", async ({ page, mocks }) => {
     const failed = target({ id: 2, repo_id: 2, status: "conflict", has_diff: true, error: "GitHub answered 502: Bad gateway" });
     const server = campaignServer(mocks, "applied", [target({ id: 1, ...opened(11) }), failed]);
@@ -232,6 +242,7 @@ test.describe("fixing one finding", () => {
     const dialog = await openFix(page);
     await dialog.getByRole("button", { name: "Preview fix" }).click();
     await expect(dialog.getByText("campaign target not found")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Open fix PR" })).toHaveCount(0); // nobody saw the change
     mocks["GET /campaigns/7/targets/1"] = healthy;
     await dialog.getByRole("button", { name: "Load the diff again" }).click();
     await expect(dialog.getByRole("button", { name: "Open fix PR" })).toBeVisible();
@@ -287,6 +298,28 @@ test("a fix campaign from the radar follows preview and PRs", async ({ page, moc
   ]);
   await expect(dialog.getByText("1 PR opened, 1 failed")).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Retry 1 failed" })).toBeVisible();
+});
+
+test("a preview is dropped when the repos it was made for change", async ({ page, mocks }) => {
+  const server = campaignServer(mocks, "pending", []);
+  server.on("create", "dry-run-ok", [target(ready)]);
+  await page.clock.install();
+  await page.goto("/");
+  await page.getByTitle(/^Policy —/).click();
+  await page.getByRole("button", { name: "Pin the fleet" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Preview changes" }).click();
+  await expect(dialog.getByRole("button", { name: "Open 1 PR" })).toBeVisible();
+
+  const before = mocks["POST /policy/simulate"] as SimulationReport;
+  const by_rule = before.by_rule.map((rule) => ({ ...rule, fixable_repo_ids: [1, 2] }));
+  mocks["POST /policy/simulate"] = { ...before, by_rule };
+  // Coming back online loads anything older than ten seconds again.
+  await page.clock.fastForward(11_000);
+  await page.evaluate(() => ["offline", "online"].forEach((e) => window.dispatchEvent(new Event(e))));
+  await expect(dialog.getByText("2 repos")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: /^Open/ })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Preview changes" })).toBeVisible();
 });
 
 test("the campaign list keeps up with a running campaign", async ({ page, mocks }) => {
