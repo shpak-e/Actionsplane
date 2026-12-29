@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { promptForToken } from "../lib/auth";
 import { useWriteGate } from "../hooks/useWriteGate";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { ChannelLogo, EmptyState, ErrorBanner, IconCheck, IconKey, IconX, TableSkeleton } from "./ui";
 import type { NotificationChannel } from "../types";
 
@@ -21,6 +22,7 @@ const DEST_FIELD: Record<string, { key: "url" | "to"; label: string; placeholder
 function ChannelRow({ channel, eventLabels }: { channel: NotificationChannel; eventLabels: Map<string, string> }) {
   const qc = useQueryClient();
   const invalidate = () => qc.invalidateQueries({ queryKey: ["notification-channels"] });
+  const [asking, setAsking] = useState(false);
 
   const toggle = useMutation({
     mutationFn: () => api.updateChannel(channel.id, { enabled: !channel.enabled }),
@@ -28,7 +30,10 @@ function ChannelRow({ channel, eventLabels }: { channel: NotificationChannel; ev
   });
   const remove = useMutation({
     mutationFn: () => api.deleteChannel(channel.id),
-    onSuccess: invalidate,
+    onSuccess: async () => {
+      await invalidate();
+      setAsking(false);
+    },
   });
   const test = useMutation({ mutationFn: () => api.testChannel(channel.id) });
 
@@ -59,6 +64,12 @@ function ChannelRow({ channel, eventLabels }: { channel: NotificationChannel; ev
             {test.data.status === "sent" ? "Test alert delivered." : test.data.detail}
           </div>
         )}
+        {toggle.isError && (
+          <div className="toast err" role="alert" style={{ marginTop: 8 }}>
+            <IconX /> Couldn't {channel.enabled ? "disable" : "enable"} this channel:{" "}
+            {toggle.error.message}
+          </div>
+        )}
         {test.isError && (
           <div className="toast err" style={{ marginTop: 8 }}>
             <IconX /> {(test.error as Error).message}
@@ -74,13 +85,30 @@ function ChannelRow({ channel, eventLabels }: { channel: NotificationChannel; ev
         </button>
         <button
           className="btn sm danger"
-          onClick={() => remove.mutate()}
-          disabled={remove.isPending}
-          title="Delete channel"
+          onClick={() => {
+            remove.reset();
+            setAsking(true);
+          }}
         >
           Remove
         </button>
       </div>
+      {asking && (
+        <ConfirmDialog
+          title={`Remove "${channel.name}"?`}
+          confirmLabel="Remove channel"
+          busyLabel="Removing…"
+          busy={remove.isPending}
+          error={remove.error}
+          onConfirm={() => remove.mutate()}
+          onCancel={() => setAsking(false)}
+        >
+          <p>
+            Alerts stop going to this channel. To bring it back, you'll have to enter its details
+            again.
+          </p>
+        </ConfirmDialog>
+      )}
     </div>
   );
 }
@@ -220,7 +248,7 @@ export function NotificationsPanel() {
         <TableSkeleton rows={3} />
       ) : channels.isError ? (
         <ErrorBanner error={channels.error} />
-      ) : channels.isLoading ? (
+      ) : channels.isPending ? (
         <TableSkeleton rows={3} />
       ) : (channels.data ?? []).length === 0 ? (
         <EmptyState icon={<IconCheck size={30} />} title="No channels yet">

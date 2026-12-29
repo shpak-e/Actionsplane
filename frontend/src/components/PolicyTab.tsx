@@ -13,6 +13,11 @@ const RULE_LABEL: Record<string, string> = {
   disallowed_trigger: "Disallow risky triggers",
 };
 
+const NOTHING_CHECKED = {
+  title: "Nothing checked yet",
+  body: "ActionsPlane hasn't audited any workflows yet, so it can't say whether they comply.",
+};
+
 /** SHA-pin readiness — auto-runs on mount. GitHub's org "require SHA-pinned actions" policy has been
  * GA since Aug 2025, and Dependabot/Renovate bump tags but can't pin to a SHA — so this is the one
  * rule you can be forced to comply with *today* and no other tool remediates. Lead with it. */
@@ -29,6 +34,9 @@ function ShaPinReadiness() {
   const rule = q.data?.by_rule.find((r) => r.rule === "require_sha_pinned");
   const unpinned = rule?.workflows ?? 0;
   const repos = rule?.repos ?? 0;
+  const checked = q.data?.workflows_evaluated ?? 0;
+  // Green only when something was checked and all of it passed; neutral while loading.
+  const state = unpinned > 0 ? "at-risk" : checked > 0 ? "clear" : "";
 
   // On error, render a neutral note — never the green "all-clear", which would misread a failed
   // check as "fully compliant".
@@ -50,14 +58,19 @@ function ShaPinReadiness() {
   }
 
   return (
-    <div className={`card shapin-hero${unpinned > 0 ? " at-risk" : " clear"}`}>
+    <div className={`card shapin-hero ${state}`}>
       <div className="shapin-badge">
-        {unpinned > 0 ? <IconShield size={20} /> : <IconCheck size={20} />}
+        {state === "clear" ? <IconCheck size={20} /> : <IconShield size={20} />}
         <span>Enforceable today</span>
       </div>
       <div className="shapin-body">
-        {q.isLoading ? (
+        {q.isPending ? (
           <div className="shapin-headline">Checking SHA-pin readiness…</div>
+        ) : checked === 0 ? (
+          <>
+            <div className="shapin-headline">{NOTHING_CHECKED.title}</div>
+            <p className="shapin-note">{NOTHING_CHECKED.body}</p>
+          </>
         ) : unpinned > 0 ? (
           <>
             <div className="shapin-headline">
@@ -76,6 +89,9 @@ function ShaPinReadiness() {
             <p className="shapin-note">
               You can enable GitHub's “require SHA-pinned actions” org policy without breaking a single
               workflow.
+            </p>
+            <p className="shapin-note">
+              {checked} workflow{checked === 1 ? "" : "s"} checked
             </p>
           </>
         )}
@@ -99,18 +115,27 @@ export function PolicyTab() {
   const [perms, setPerms] = useState(true);
   const [triggers, setTriggers] = useState("pull_request_target");
 
+  const disallowed = triggers
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const hasRule = sha || perms || disallowed.length > 0;
+
   const sim = useMutation({
     mutationFn: () =>
       api.simulatePolicy({
         require_sha_pinned: sha,
         require_permissions: perms,
-        disallowed_triggers: triggers
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean),
+        disallowed_triggers: disallowed,
       }),
   });
   const report = sim.data;
+
+  // A result only holds for the rules it was run with, so changing a rule clears it.
+  function change(apply: () => void) {
+    apply();
+    sim.reset();
+  }
 
   return (
     <section>
@@ -127,11 +152,11 @@ export function PolicyTab() {
 
       <div className="card policy-form">
         <label className="policy-check">
-          <input type="checkbox" checked={sha} onChange={(e) => setSha(e.target.checked)} />
+          <input type="checkbox" checked={sha} onChange={(e) => change(() => setSha(e.target.checked))} />
           Require SHA-pinned actions
         </label>
         <label className="policy-check">
-          <input type="checkbox" checked={perms} onChange={(e) => setPerms(e.target.checked)} />
+          <input type="checkbox" checked={perms} onChange={(e) => change(() => setPerms(e.target.checked))} />
           Require a top-level permissions block
         </label>
         <label className="policy-triggers">
@@ -139,11 +164,11 @@ export function PolicyTab() {
           <input
             className="settings-input"
             value={triggers}
-            onChange={(e) => setTriggers(e.target.value)}
+            onChange={(e) => change(() => setTriggers(e.target.value))}
             placeholder="pull_request_target, workflow_run"
           />
         </label>
-        <button className="btn primary" onClick={() => sim.mutate()} disabled={sim.isPending}>
+        <button className="btn primary" onClick={() => sim.mutate()} disabled={!hasRule || sim.isPending}>
           {sim.isPending ? "Simulating…" : "Simulate policy"}
         </button>
       </div>
@@ -171,7 +196,11 @@ export function PolicyTab() {
             </div>
           </div>
 
-          {report.by_rule.length === 0 ? (
+          {report.workflows_evaluated === 0 ? (
+            <EmptyState icon={<IconShield size={34} />} title={NOTHING_CHECKED.title}>
+              {NOTHING_CHECKED.body}
+            </EmptyState>
+          ) : report.workflows_violating === 0 ? (
             <EmptyState icon={<IconShield size={34} />} title="Fleet is already compliant">
               No workflow violates the selected rules — you can enforce this ruleset safely.
             </EmptyState>
@@ -182,12 +211,19 @@ export function PolicyTab() {
                   <div className="rule-main">
                     <div className="rule-name">{RULE_LABEL[r.rule] ?? r.rule}</div>
                     <div className="rule-impact">
-                      breaks <strong>{r.workflows}</strong> workflow{r.workflows === 1 ? "" : "s"} in{" "}
-                      <strong>{r.repos}</strong> repo{r.repos === 1 ? "" : "s"}
+                      {r.workflows === 0 ? (
+                        "breaks nothing"
+                      ) : (
+                        <>
+                          breaks <strong>{r.workflows}</strong> workflow
+                          {r.workflows === 1 ? "" : "s"} in <strong>{r.repos}</strong> repo
+                          {r.repos === 1 ? "" : "s"}
+                        </>
+                      )}
                     </div>
                   </div>
                   <div className="rule-fix">
-                    {r.fix_operation ? (
+                    {r.workflows === 0 ? null : r.fix_operation ? (
                       <CampaignButton
                         name={`Fix: ${RULE_LABEL[r.rule] ?? r.rule}`}
                         operation={r.fix_operation}

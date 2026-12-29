@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "./api";
+import { api, isUnauthorized } from "./api";
 import { NavRail, type RailTab } from "./components/NavRail";
 import { RepoTree, type WorkflowSel } from "./components/RepoTree";
 import { DashboardTab } from "./components/DashboardTab";
@@ -15,7 +15,8 @@ import { RadarTab } from "./components/RadarTab";
 import { AdvisoriesTab } from "./components/AdvisoriesTab";
 import { CampaignsTab } from "./components/CampaignsTab";
 import { ActivityTab } from "./components/ActivityTab";
-import { SettingsTab } from "./components/SettingsTab";
+import { SettingsTab, type SettingsSection } from "./components/SettingsTab";
+import { ConnectScreen } from "./components/ConnectScreen";
 import { DocsTab } from "./components/DocsTab";
 import { SyncButton } from "./components/SyncButton";
 import { SettingsMenu } from "./components/SettingsMenu";
@@ -38,6 +39,7 @@ import {
   IconX,
 } from "./components/ui";
 import { useEventStream } from "./hooks/useEventStream";
+import { useIdentity } from "./hooks/useIdentity";
 import { useMode } from "./hooks/useMode";
 import { useRepos } from "./hooks/useRepos";
 import { useTheme } from "./hooks/useTheme";
@@ -99,13 +101,15 @@ export default function App() {
   const [repoId, setRepoId] = useState<number | null>(null);
   const [workflow, setWorkflow] = useState<WorkflowSel>(null);
   const [tab, setTab] = useState<Tab>("home");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("notifications");
   const [selectedRun, setSelectedRun] = useState<Run | null>(null);
   const [firstRunDismissed, setFirstRunDismissed] = useState(false);
   const { connected, reconnect } = useEventStream();
   const { data: mode } = useMode();
   const { theme, toggle } = useTheme();
   const hasToken = useHasOperateToken();
-  const { repos, byId } = useRepos();
+  const { error: identityError } = useIdentity();
+  const { repos, byId, isSuccess: reposLoaded } = useRepos();
 
   // Cached (shared with the tabs) — drive the attention badges on the rail.
   const { data: scorecard } = useQuery({ queryKey: ["scorecard"], queryFn: api.scorecard });
@@ -225,6 +229,13 @@ export default function App() {
     setWorkflow(wf);
   }
 
+  function openRepoSettings() {
+    setSettingsSection("repositories");
+    setTab("settings");
+  }
+
+  if (isUnauthorized(identityError)) return <ConnectScreen onReconnect={reconnect} />;
+
   // The repo tree only scopes the repo-centric tabs; the fleet-wide tabs (Radar, Policy,
   // Pipelines, Campaigns, Repos) ignore a selection, so we hide it there rather than show an
   // always-on panel that does nothing on those views.
@@ -233,8 +244,10 @@ export default function App() {
   const scopeName = scopedRepo ? `${scopedRepo.owner}/${scopedRepo.name}` : null;
 
   // First-run nudge: writes are gated on an operate token, and the fleet is empty until repos are
-  // added. Rather than leave every Fix button disabled with a dead tooltip, point the way.
-  const showFirstRun = !firstRunDismissed && (!hasToken || repos.length === 0);
+  // added. Rather than leave every Fix button disabled with a dead tooltip, point the way. Waits for
+  // the repo list, so a slow or failed load is never described as an empty fleet.
+  const noRepos = reposLoaded && repos.length === 0;
+  const showFirstRun = !firstRunDismissed && reposLoaded && (!hasToken || noRepos);
 
   return (
     <div className="app">
@@ -298,14 +311,23 @@ export default function App() {
         {showFirstRun && (
           <div className="firstrun">
             <span className="firstrun-msg">
-              {repos.length === 0
-                ? "Add repositories from the Repos tab, then "
-                : "To open fix PRs and run campaigns, "}
-              set an operate token to enable the write controls.
+              {noRepos ? (
+                <>
+                  No repositories yet. {hasToken ? "Add" : "Set an operate token, then add"} them in{" "}
+                  <button className="link-cell" onClick={openRepoSettings}>
+                    Settings → Repositories
+                  </button>
+                  .
+                </>
+              ) : (
+                "To open fix PRs and run campaigns, set an operate token."
+              )}
             </span>
-            <button className="btn sm primary" onClick={promptForToken}>
-              <IconKey size={13} /> Set operate token
-            </button>
+            {!hasToken && (
+              <button className="btn sm primary" onClick={promptForToken}>
+                <IconKey size={13} /> Set operate token
+              </button>
+            )}
             <button
               className="firstrun-close"
               onClick={() => setFirstRunDismissed(true)}
@@ -324,6 +346,7 @@ export default function App() {
               selectedWorkflow={workflow}
               onSelectRepo={selectRepo}
               onSelectWorkflow={selectWorkflow}
+              onAddRepos={openRepoSettings}
             />
           )}
           <main className="content">
@@ -346,7 +369,9 @@ export default function App() {
             {tab === "cost" && <CostTab />}
             {tab === "campaigns" && <CampaignsTab />}
             {tab === "activity" && <ActivityTab />}
-            {tab === "settings" && <SettingsTab />}
+            {tab === "settings" && (
+              <SettingsTab section={settingsSection} onSection={setSettingsSection} />
+            )}
             {tab === "docs" && <DocsTab />}
           </main>
         </div>

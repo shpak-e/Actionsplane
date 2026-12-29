@@ -263,6 +263,14 @@ export const mode: Mode = {
 const identity: Identity = { actor: "token:e2e", role: "admin" };
 const eventTicket: EventTicket = { ticket: "e2e-ticket", expires_in: 60 };
 
+/** An error response, for tests that need a call to fail. */
+export class Failure {
+  constructor(
+    readonly status: number,
+    readonly detail: string,
+  ) {}
+}
+
 /** One canned JSON response per API call, keyed by `METHOD /path` without the /api/v1 prefix. */
 export const responses: Record<string, unknown> = {
   "GET /mode": mode,

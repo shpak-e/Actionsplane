@@ -4,7 +4,7 @@ import { IconCheck, IconKey } from "./ui";
 
 /**
  * Header settings popover for the operate API token (review 4, NEW-3). Paste the server's
- * `ACTIONSPLANE_API_TOKEN` here to enable the write controls (Re-run, Sync); the token lives only
+ * `ACTIONSPLANE_API_TOKEN` here to read data and enable the write controls; the token lives only
  * in this browser (localStorage) and is attached as `Authorization: Bearer` by `api.ts`. The key
  * button glows when a token is set. Tokenless "open" deployments simply never set one and the
  * write controls stay hidden.
@@ -52,7 +52,7 @@ export function SettingsMenu() {
         title={
           hasToken
             ? "Operate token set — writes enabled. Click to change."
-            : "Set an operate token to enable Re-run / Sync"
+            : "Set an operate token to make changes"
         }
         aria-label="API token settings"
         aria-expanded={open}
@@ -69,7 +69,7 @@ export function SettingsMenu() {
             </label>
             <p className="settings-hint">
               Sent as <code>Authorization: Bearer</code> on every request and stored only in this
-              browser. Required for Re-run and Sync.
+              browser. Needed to make changes and, on most servers, to view data.
             </p>
             <input
               id="operate-token"

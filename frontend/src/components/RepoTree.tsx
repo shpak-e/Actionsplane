@@ -41,7 +41,7 @@ function RepoNode({
 
   // Fetched on expand, not on mount: the tree renders every repo, so mounting it used to fire one
   // request per repo in the fleet.
-  const { data: workflows = [], isLoading: workflowsLoading } = useQuery({
+  const { data: workflows = [], isPending: workflowsPending, isError: workflowsFailed } = useQuery({
     queryKey: ["workflows", repo.id],
     queryFn: () => api.workflows(repo.id),
     enabled: open,
@@ -87,7 +87,11 @@ function RepoNode({
       {open && (
         <ul className="wf-list">
           {workflows.length === 0 ? (
-            <li className="wf-empty">{workflowsLoading ? "loading…" : "no workflows indexed"}</li>
+            <li className="wf-empty">{workflowsFailed
+                ? "couldn’t load workflows"
+                : workflowsPending
+                  ? "loading…"
+                  : "no workflows indexed"}</li>
           ) : (
             workflows.map((w) => {
               const latest = latestByWorkflow.get(w.id);
@@ -119,13 +123,15 @@ export function RepoTree({
   selectedWorkflow,
   onSelectRepo,
   onSelectWorkflow,
+  onAddRepos,
 }: {
   selectedRepoId: number | null;
   selectedWorkflow: WorkflowSel;
+  onAddRepos: () => void;
   onSelectRepo: (id: number | null) => void;
   onSelectWorkflow: (repoId: number, w: WorkflowSel) => void;
 }) {
-  const { repos, isLoading } = useRepos();
+  const { repos, isLoading, isError, isSuccess } = useRepos();
 
   return (
     <aside className="sidebar">
@@ -144,9 +150,15 @@ export function RepoTree({
 
         {isLoading && <div className="skeleton skeleton-row" style={{ width: "80%" }} />}
 
-        {!isLoading && repos.length === 0 && (
-          <p className="muted" style={{ padding: "8px 10px", fontSize: 12 }}>
-            No repositories yet — add them from the <strong>Repos</strong> tab.
+        {isError && <p className="tree-note muted">Couldn’t load repositories.</p>}
+
+        {isSuccess && repos.length === 0 && (
+          <p className="tree-note muted">
+            No repositories yet. Add them in{" "}
+            <button className="link-cell" onClick={onAddRepos}>
+              Settings → Repositories
+            </button>
+            .
           </p>
         )}
 
