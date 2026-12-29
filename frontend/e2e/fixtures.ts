@@ -20,7 +20,7 @@ export const test = base.extend<{
 
   /**
    * This test's API responses. Change an entry before `page.goto` to give the test other data. An
-   * entry can be a `Failure`, or a function of the request that returns either.
+   * entry can be a `Failure`, or a function of the request that returns either (or a promise of it).
    */
   mocks: async ({}, use) => use({ ...responses }),
 
@@ -68,7 +68,7 @@ export const test = base.extend<{
         const key = `${request.method()} ${url.pathname.replace(API, "")}`;
         if (url.origin === baseURL && key in mocks) {
           const mock = mocks[key];
-          const reply = typeof mock === "function" ? mock(request) : mock;
+          const reply = typeof mock === "function" ? await mock(request) : mock;
           return reply instanceof Failure
             ? route.fulfill({ status: reply.status, json: { detail: reply.detail } })
             : route.fulfill({ json: reply });

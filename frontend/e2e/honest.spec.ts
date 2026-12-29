@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { finding } from "./mocks";
+import { Failure, finding } from "./mocks";
 
 /* Messages that claim something only when it is true. */
 
@@ -49,6 +49,41 @@ test("a compliant fleet is reported as compliant, with the number checked", asyn
   await main.getByRole("button", { name: "Simulate policy" }).click();
   await expect(main.getByText("Fleet is already compliant")).toBeVisible();
   await expect(main.getByText("breaks 0")).toHaveCount(0);
+
+  // The answer was for the rules as they were, so changing one takes it away.
+  await main.getByLabel("Require a top-level permissions block").uncheck();
+  await expect(main.getByText("Fleet is already compliant")).toHaveCount(0);
+});
+
+test("going offline is not reported as nothing checked", async ({ page, context }) => {
+  await page.goto("/");
+  await expect(page.getByRole("main").getByText("main #128")).toBeVisible();
+  await context.setOffline(true);
+  await page.getByRole("complementary", { name: "Sections" }).getByTitle(/^Policy —/).click();
+  await expect(page.getByText("Checking SHA-pin readiness…")).toBeVisible();
+  await expect(page.getByText("Nothing checked yet")).toHaveCount(0);
+});
+
+test("a channel that can't be switched off says so", async ({ page, mocks }) => {
+  mocks["PATCH /notifications/channels/41"] = new Failure(500, "the server said no");
+  await openTab(page, "Settings");
+  await page.getByRole("button", { name: "Disable" }).click();
+  await expect(page.getByRole("main").getByRole("alert")).toContainText("the server said no");
+});
+
+test("workflows that fail to load are not reported as missing", async ({ page, mocks }) => {
+  mocks["GET /repos/1/workflows"] = new Failure(403, "no access");
+  await openTab(page, "Runs");
+  await page.getByTitle("demo-org/payments-api").first().click();
+  await expect(page.locator(".wf-list")).toHaveText("couldn’t load workflows");
+});
+
+test("a failed role lookup is not reported as having no token", async ({ page, mocks }) => {
+  mocks["GET /access/me"] = new Failure(502, "bad gateway");
+  await openTab(page, "Settings");
+  await page.getByRole("button", { name: "API access" }).click();
+  await expect(page.getByRole("main")).toContainText("bad gateway");
+  await expect(page.getByText("You are currently")).toHaveCount(0);
 });
 
 test("a simulation offers a fix only for the rules that something breaks", async ({ page, mocks }) => {

@@ -50,9 +50,12 @@ export function ConfirmDialog({
         if (!busy) onCancel();
       }}
       onClose={() => {
-        // Browsers may close it on a second Escape regardless. Skipped if it was reopened at once,
-        // which is what StrictMode does in development.
-        if (!dialogRef.current?.open) onCancel();
+        // Browsers close it after a few Escapes regardless. While the action runs, bring it back:
+        // its result is shown here. Already open again means StrictMode reopened it (development).
+        const dialog = dialogRef.current;
+        if (!dialog || dialog.open) return;
+        if (busy) dialog.showModal();
+        else onCancel();
       }}
     >
       <h2 id={titleId}>{title}</h2>

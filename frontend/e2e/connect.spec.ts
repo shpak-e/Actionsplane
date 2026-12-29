@@ -44,6 +44,19 @@ test.describe("without a saved token", () => {
     await expect(page.getByRole("alert")).toContainText("Couldn't check the token: bad gateway");
   });
 
+  test("a browser that can't save the token says so", async ({ page, mocks }) => {
+    requireToken(mocks, new Set(["Bearer good"]));
+    await page.addInitScript(() => {
+      Storage.prototype.setItem = () => {
+        throw new DOMException("blocked", "SecurityError");
+      };
+    });
+    await page.goto("/");
+    await page.getByLabel("API token").fill("good");
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByRole("alert")).toContainText("your browser blocked saving it");
+  });
+
   test("a server that needs no token opens normally", async ({ page }) => {
     await page.goto("/");
     await expect(page.getByRole("main").getByText("main #128")).toBeVisible();
@@ -68,6 +81,29 @@ test("a token that is revoked while the app is open leads to the connect screen"
   await page.getByLabel("API token").fill("e2e-token");
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByRole("main").getByText("nightly-build")).toBeVisible();
+});
+
+test("live updates resume after connecting again with the same token", async ({ page, mocks }) => {
+  const valid = new Set<string>();
+  requireToken(mocks, valid);
+  await page.goto("/");
+  await expect(page.getByText("no longer accepts the saved token")).toBeVisible();
+  valid.add("Bearer e2e-token");
+  await page.getByLabel("API token").fill("e2e-token");
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByTitle(/^Live —/)).toBeVisible();
+});
+
+test("a change refused for a revoked token leads to the connect screen", async ({ page, mocks }) => {
+  const valid = new Set(["Bearer e2e-token"]);
+  mocks["DELETE /notifications/channels/41"] = {};
+  requireToken(mocks, valid);
+  await page.goto("/");
+  await page.getByRole("complementary", { name: "Sections" }).getByTitle(/^Settings —/).click();
+  await page.getByRole("button", { name: "Remove" }).click();
+  valid.clear();
+  await page.getByRole("button", { name: "Remove channel" }).click();
+  await expect(page.getByRole("heading", { name: "Connect with a token" })).toBeVisible();
 });
 
 test("a refused request shows its error at once", async ({ page, mocks }) => {

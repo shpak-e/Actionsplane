@@ -1,11 +1,24 @@
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import { useRepos } from "../hooks/useRepos";
 import { useWriteGate } from "../hooks/useWriteGate";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { IconCheck } from "./ui";
-import type { Repo } from "../types";
+import { IconCheck, IconX } from "./ui";
+import type { Repo, RequireCheckOut } from "../types";
+
+/**
+ * The server changes the repositories one by one within a single request. If that request breaks off,
+ * some may be done already. A 4xx or a 503 (no GitHub App) is refused before the first one.
+ */
+function explain(error: Error): Error {
+  const refused = error instanceof ApiError && (error.status < 500 || error.status === 503);
+  if (refused) return error;
+  return new Error(
+    `${error.message}. Some repositories may already have been changed, so check their rulesets on ` +
+      "GitHub before you try again.",
+  );
+}
 
 /**
  * W7 — require a status check across the fleet. Unlike everything else, this is a *direct* GitHub
@@ -19,13 +32,18 @@ export function RequireCheckPanel() {
   const [asking, setAsking] = useState<{ check: string; repos: Repo[] } | null>(null);
   const gate = useWriteGate();
   const { repos } = useRepos();
+  // Kept apart from the mutation, so asking again and cancelling doesn't clear it.
+  const [res, setRes] = useState<RequireCheckOut | null>(null);
 
   const m = useMutation({
     mutationFn: (ask: { check: string; repos: Repo[] }) =>
       api.requireCheck({ check: ask.check, repo_ids: ask.repos.map((r) => r.id) }),
-    onSuccess: () => setAsking(null),
+    onSuccess: (result) => {
+      setRes(result);
+      setAsking(null);
+    },
   });
-  const res = m.data;
+  const error = m.error && explain(m.error);
   const ok = res?.results.filter((r) => r.status === "required").length ?? 0;
 
   return (
@@ -60,20 +78,25 @@ export function RequireCheckPanel() {
 
       {gate.reason && <p className="settings-hint">{gate.reason}</p>}
 
+      {error && !asking && (
+        <div className="toast err" role="alert">
+          <IconX /> {error.message}
+        </div>
+      )}
       {asking && (
         <ConfirmDialog
           title={`Require "${asking.check}" on ${asking.repos.length} ${asking.repos.length === 1 ? "repository" : "repositories"}?`}
           confirmLabel="Require check"
           busyLabel="Applying…"
           busy={m.isPending}
-          error={m.error}
+          error={error}
           onConfirm={() => m.mutate(asking)}
           onCancel={() => setAsking(null)}
         >
           <p>
-            This changes GitHub right away, without a pull request. Nothing can be merged into the
-            default branch until a check with this exact name passes. In a repository that never runs
-            it, that blocks every merge.
+            This changes GitHub right away, without a pull request. Nothing can be merged or pushed
+            to the default branch until a check with this exact name passes. In a repository that
+            never runs it, that blocks every change.
           </p>
           <ul className="confirm-list mono">
             {asking.repos.map((r) => (

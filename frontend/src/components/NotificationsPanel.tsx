@@ -64,6 +64,12 @@ function ChannelRow({ channel, eventLabels }: { channel: NotificationChannel; ev
             {test.data.status === "sent" ? "Test alert delivered." : test.data.detail}
           </div>
         )}
+        {toggle.isError && (
+          <div className="toast err" role="alert" style={{ marginTop: 8 }}>
+            <IconX /> Couldn't {channel.enabled ? "disable" : "enable"} this channel:{" "}
+            {toggle.error.message}
+          </div>
+        )}
         {test.isError && (
           <div className="toast err" style={{ marginTop: 8 }}>
             <IconX /> {(test.error as Error).message}
@@ -242,7 +248,7 @@ export function NotificationsPanel() {
         <TableSkeleton rows={3} />
       ) : channels.isError ? (
         <ErrorBanner error={channels.error} />
-      ) : channels.isLoading ? (
+      ) : channels.isPending ? (
         <TableSkeleton rows={3} />
       ) : (channels.data ?? []).length === 0 ? (
         <EmptyState icon={<IconCheck size={30} />} title="No channels yet">

@@ -122,7 +122,7 @@ test("requiring a check across repositories shows the exact name and repos first
   await start.click();
   const dialog = page.getByRole("dialog", { name: 'Require "unit tests" on 2 repositories?' });
   await expect(dialog.getByRole("listitem")).toHaveText(["demo-org/payments-api", "demo-org/web-app"]);
-  await expect(dialog).toContainText("blocks every merge");
+  await expect(dialog).toContainText("blocks every change");
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toBeHidden();
   expect(writes).toEqual([]);
@@ -134,7 +134,43 @@ test("requiring a check across repositories shows the exact name and repos first
 
   // The result keeps naming the check that was required, whatever is typed next.
   await name.fill("something else");
-  await expect(page.getByRole("main")).toContainText("Required unit tests on 1 of 2 repos.");
+  const main = page.getByRole("main");
+  await expect(main).toContainText("Required unit tests on 1 of 2 repos.");
+
+  // Asking again and cancelling keeps it: nowhere else says which repositories failed, and why.
+  await start.click();
+  await page.keyboard.press("Escape");
+  await expect(main).toContainText("GitHub returned 422");
+});
+
+test("a check that may have been applied to some repositories says so", async ({ page, mocks }) => {
+  mocks["POST /governance/require-check"] = new Failure(504, "504 Gateway Time-out");
+  await openTab(page, "Policy");
+  await page.getByRole("textbox", { name: "Check name" }).fill("build");
+  await page.getByRole("button", { name: "Require across 2 repos" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Require check" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("may already have been changed");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("main").getByRole("alert")).toContainText("504 Gateway Time-out");
+});
+
+test("the dialog stays until a running action has finished", async ({ page, mocks }) => {
+  let finish = () => {};
+  mocks["DELETE /repos/1"] = () =>
+    new Promise((resolve) => {
+      finish = () => resolve(new Failure(500, "the server said no"));
+    });
+  await openSettings(page, "Repositories");
+  await page.getByRole("main").getByRole("button", { name: "Remove", exact: true }).first().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Remove repository" }).click();
+  await expect(dialog.getByRole("button", { name: "Removing…" })).toBeVisible();
+  // Browsers let a page block only the first few Escapes.
+  for (let i = 0; i < 6; i++) await page.keyboard.press("Escape");
+  await expect(dialog).toBeVisible();
+  finish();
+  await expect(dialog).toContainText("the server said no");
 });
 
 test("with many repositories, the dialog fits the screen and Cancel is still the default", async ({ page, mocks }) => {

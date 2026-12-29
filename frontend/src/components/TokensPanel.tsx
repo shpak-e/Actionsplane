@@ -61,7 +61,7 @@ function TokenRow({ token }: { token: ApiToken }) {
           onConfirm={() => revoke.mutate()}
           onCancel={() => setAsking(false)}
         >
-          <p>Anything using this token loses access right away. This can't be undone.</p>
+          <p>New requests with this token are refused right away. This can't be undone.</p>
         </ConfirmDialog>
       )}
     </div>
@@ -69,7 +69,7 @@ function TokenRow({ token }: { token: ApiToken }) {
 }
 
 export function TokensPanel() {
-  const { role, isAdmin } = useIdentity();
+  const { role, isAdmin, isPending, error: identityError } = useIdentity();
   const qc = useQueryClient();
   const tokens = useQuery({
     queryKey: ["api-tokens"],
@@ -104,6 +104,10 @@ export function TokensPanel() {
       setName("");
     },
   });
+
+  // Still looking up the role, or the lookup failed: neither says anything about the token.
+  if (!role && isPending) return <TableSkeleton rows={3} />;
+  if (!role && identityError) return <ErrorBanner error={identityError} />;
 
   if (!isAdmin) {
     return (
@@ -197,7 +201,7 @@ export function TokensPanel() {
 
       {tokens.isError ? (
         <ErrorBanner error={tokens.error} />
-      ) : tokens.isLoading ? (
+      ) : tokens.isPending ? (
         <TableSkeleton rows={3} />
       ) : list.length === 0 ? (
         <EmptyState icon={<IconKey size={30} />} title="No API tokens yet">

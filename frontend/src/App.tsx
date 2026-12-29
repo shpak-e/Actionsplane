@@ -234,7 +234,7 @@ export default function App() {
     setTab("settings");
   }
 
-  if (isUnauthorized(identityError)) return <ConnectScreen />;
+  if (isUnauthorized(identityError)) return <ConnectScreen onReconnect={reconnect} />;
 
   // The repo tree only scopes the repo-centric tabs; the fleet-wide tabs (Radar, Policy,
   // Pipelines, Campaigns, Repos) ignore a selection, so we hide it there rather than show an

@@ -7,18 +7,25 @@ import { IconKey, IconX } from "./ui";
 /**
  * Replaces the whole app while the server refuses to show anything without a valid token. A token
  * is checked before it is saved, so a wrong one gets an answer here instead of an app full of errors.
+ * `onReconnect` restarts live updates, which stop when the server refuses the token.
  */
-export function ConnectScreen() {
+export function ConnectScreen({ onReconnect }: { onReconnect: () => void }) {
   const [draft, setDraft] = useState("");
+  const [notSaved, setNotSaved] = useState(false);
   const hadToken = useHasOperateToken();
   const qc = useQueryClient();
 
   const connect = useMutation({
     mutationFn: (token: string) => api.checkToken(token),
     onSuccess: (_, token) => {
-      // Saving a different token reloads all data (see main.tsx). Saving the same one doesn't.
-      if (token === getOperateToken()) void qc.resetQueries();
-      else setOperateToken(token);
+      // Saving a different token reloads everything (see main.tsx). Saving the same one doesn't.
+      if (token === getOperateToken()) {
+        void qc.resetQueries();
+        onReconnect();
+      } else {
+        setOperateToken(token);
+        setNotSaved(getOperateToken() !== token);
+      }
     },
   });
 
@@ -50,6 +57,12 @@ export function ConnectScreen() {
           autoFocus
           onChange={(e) => setDraft(e.target.value)}
         />
+        {notSaved && !connect.isError && (
+          <div className="toast err" role="alert">
+            <IconX /> The token works, but your browser blocked saving it. Allow this site to store
+            data, then try again.
+          </div>
+        )}
         {connect.isError && (
           <div className="toast err" role="alert">
             <IconX />{" "}

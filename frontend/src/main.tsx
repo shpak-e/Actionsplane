@@ -1,10 +1,21 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
 import { ApiError, isUnauthorized } from "./api";
 import { getOperateToken, onOperateTokenChange } from "./lib/auth";
 import "./styles.css";
+
+/**
+ * The saved token stopped working while the app was open: look the identity up again, which brings up
+ * the connect screen (App.tsx). Skipped if that lookup is running, or was itself refused.
+ */
+function onApiError(error: Error) {
+  const queryKey = ["me", getOperateToken()];
+  const me = queryClient.getQueryState(queryKey);
+  if (!isUnauthorized(error) || me?.status === "pending" || isUnauthorized(me?.error)) return;
+  void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+}
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -16,16 +27,8 @@ const queryClient = new QueryClient({
         !(error instanceof ApiError && error.status < 500) && failures < 3,
     },
   },
-  queryCache: new QueryCache({
-    // The saved token stopped working while the app was open: look the identity up again, which
-    // brings up the connect screen (App.tsx).
-    onError: (error) => {
-      const me = ["me", getOperateToken()];
-      if (isUnauthorized(error) && queryClient.getQueryState(me)?.status === "success") {
-        void queryClient.invalidateQueries({ queryKey: me }, { cancelRefetch: false });
-      }
-    },
-  }),
+  queryCache: new QueryCache({ onError: onApiError }),
+  mutationCache: new MutationCache({ onError: onApiError }),
 });
 
 // A token change is an identity change: everything cached was fetched (and authorised) as someone

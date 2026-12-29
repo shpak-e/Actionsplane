@@ -13,7 +13,7 @@ export function ReposTab() {
   const [spec, setSpec] = useState("");
   const [removing, setRemoving] = useState<Repo | null>(null);
 
-  const { data: repos = [], isLoading, isError, error } = useQuery({
+  const { data: repos = [], isPending, isError, error } = useQuery({
     queryKey: ["allRepos"],
     queryFn: api.allRepos,
   });
@@ -104,7 +104,7 @@ export function ReposTab() {
 
       {isError ? (
         <ErrorBanner error={error} />
-      ) : isLoading ? (
+      ) : isPending ? (
         <TableSkeleton />
       ) : ordered.length === 0 ? (
         <EmptyState icon={<IconRepo size={34} />} title="No repositories">

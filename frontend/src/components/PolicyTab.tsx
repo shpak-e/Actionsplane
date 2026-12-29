@@ -64,7 +64,7 @@ function ShaPinReadiness() {
         <span>Enforceable today</span>
       </div>
       <div className="shapin-body">
-        {q.isLoading ? (
+        {q.isPending ? (
           <div className="shapin-headline">Checking SHA-pin readiness…</div>
         ) : checked === 0 ? (
           <>
@@ -131,6 +131,12 @@ export function PolicyTab() {
   });
   const report = sim.data;
 
+  // A result only holds for the rules it was run with, so changing a rule clears it.
+  function change(apply: () => void) {
+    apply();
+    sim.reset();
+  }
+
   return (
     <section>
       <div className="content-head">
@@ -146,11 +152,11 @@ export function PolicyTab() {
 
       <div className="card policy-form">
         <label className="policy-check">
-          <input type="checkbox" checked={sha} onChange={(e) => setSha(e.target.checked)} />
+          <input type="checkbox" checked={sha} onChange={(e) => change(() => setSha(e.target.checked))} />
           Require SHA-pinned actions
         </label>
         <label className="policy-check">
-          <input type="checkbox" checked={perms} onChange={(e) => setPerms(e.target.checked)} />
+          <input type="checkbox" checked={perms} onChange={(e) => change(() => setPerms(e.target.checked))} />
           Require a top-level permissions block
         </label>
         <label className="policy-triggers">
@@ -158,7 +164,7 @@ export function PolicyTab() {
           <input
             className="settings-input"
             value={triggers}
-            onChange={(e) => setTriggers(e.target.value)}
+            onChange={(e) => change(() => setTriggers(e.target.value))}
             placeholder="pull_request_target, workflow_run"
           />
         </label>
