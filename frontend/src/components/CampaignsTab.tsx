@@ -57,10 +57,6 @@ function TargetRow({
             <ExternalLink href={target.pr_url}>
               PR #{target.pr_number} <IconExternal />
             </ExternalLink>
-          ) : target.error ? (
-            <span className="ct-err mono" title={target.error}>
-              {target.error.slice(0, 60)}
-            </span>
           ) : hasDiff ? (
             <span className="ct-ok mono">{open ? "hide diff" : "view diff"}</span>
           ) : target.status === "dry-run-ok" ? (
@@ -71,8 +67,9 @@ function TargetRow({
           </span>
         </span>
       </button>
+      {target.error && <p className="ct-note ct-err">{target.error}</p>}
       {open && hasDiff && diff.data && <DiffBlock text={diff.data} />}
-      {open && hasDiff && diff.isPending && <p className="settings-hint ct-note">Loading the diff…</p>}
+      {open && hasDiff && diff.isPending && <p className="ct-note subtle">Loading the diff…</p>}
       {open && hasDiff && diff.isError && <ErrorBanner error={diff.error} />}
     </div>
   );

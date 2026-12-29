@@ -154,17 +154,16 @@ export function CampaignButton({
                             <ExternalLink href={t.pr_url}>
                               PR #{t.pr_number} <IconExternal />
                             </ExternalLink>
-                          ) : t.error ? (
-                            <span className="ct-err mono">{t.error.slice(0, 40)}</span>
                           ) : t.status !== "dry-run-ok" ? (
                             <span className="subtle mono">
-                              {targetStatusLabel(t.status).toLowerCase()}
+                              {targetStatusLabel(t.status)}
                             </span>
                           ) : t.has_diff ? (
                             <span className="ct-ok mono">ready</span>
                           ) : (
                             <span className="subtle mono">no change</span>
                           )}
+                          {t.error && <span className="ct-err">{t.error}</span>}
                         </li>
                       );
                     })}
