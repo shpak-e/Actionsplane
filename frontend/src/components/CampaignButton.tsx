@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { promptForToken } from "../lib/auth";
 import { operationLabel } from "../lib/labels";
+import { placePopover } from "../lib/popover";
 import { useRepos } from "../hooks/useRepos";
 import { useWriteGate } from "../hooks/useWriteGate";
 import { ExternalLink, IconArrowRight, IconCheck, IconExternal, IconX } from "./ui";
@@ -29,7 +30,7 @@ export function CampaignButton({
   params?: Record<string, unknown> | null;
   label?: string;
 }) {
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const [pos, setPos] = useState<CSSProperties | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
   const gate = useWriteGate();
   const { byId } = useRepos();
@@ -69,11 +70,7 @@ export function CampaignButton({
 
   function open() {
     const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return;
-    const width = 340;
-    const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
-    const top = r.bottom + 260 > window.innerHeight ? Math.max(8, r.top - 8) : r.bottom + 6;
-    setPos({ top, left });
+    if (r) setPos(placePopover(r, 340));
   }
 
   return (
@@ -100,7 +97,7 @@ export function CampaignButton({
         createPortal(
           <>
             <div className="fix-scrim" onClick={() => setPos(null)} />
-            <div className="fix-pop campaign-pop" role="dialog" style={{ top: pos.top, left: pos.left }}>
+            <div className="fix-pop campaign-pop" role="dialog" style={pos}>
               <div className="settings-label">
                 {operationLabel(operation)} · {repoIds.length} repo{repoIds.length === 1 ? "" : "s"}
               </div>

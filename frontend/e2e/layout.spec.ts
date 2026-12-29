@@ -1,0 +1,181 @@
+import type { Campaign, Finding } from "../src/types";
+import { expect, test } from "./fixtures";
+import { finding, radar } from "./mocks";
+
+/*
+ * Can a person reach everything with a mouse?
+ *
+ * Playwright scrolls by script when it clicks, even inside areas cut off by `overflow: hidden`,
+ * where nobody else can. So these tests turn the mouse wheel and then check what is in view.
+ */
+
+const LAPTOPS = [
+  { width: 1280, height: 720 },
+  { width: 1366, height: 768 },
+  { width: 1440, height: 900 },
+];
+
+/** Enough findings to fill any of these screens, as wide as real ones get. */
+const manyFindings: Finding[] = Array.from({ length: 40 }, (_, i) => ({
+  ...finding,
+  id: 600 + i,
+  path: ".github/workflows/build-and-publish-container-images.yml",
+  ref: "docker/setup-buildx-action@v3",
+  message: `docker/setup-buildx-action@v3 is pinned to a mutable tag, not a commit SHA (${i + 1})`,
+}));
+
+const longDiff = Array.from(
+  { length: 80 },
+  (_, i) => `-      - uses: docker/setup-buildx-action@v3 # ${i}\n+      - uses: docker/setup-buildx-action@${"a".repeat(40)}`,
+).join("\n");
+
+const preview: Campaign = {
+  id: 70,
+  name: "fix",
+  operation: "pin-shas",
+  status: "dry-run-ok",
+  created_at: "2026-01-05T00:00:00Z",
+  targets: [
+    { id: 1, repo_id: 1, status: "dry-run-ok", pr_number: null, pr_url: null, diff_preview: longDiff, error: null },
+  ],
+  verification: null,
+};
+
+test.beforeEach(({ mocks }) => {
+  mocks["GET /findings"] = { items: manyFindings, total: manyFindings.length };
+  mocks["POST /campaigns"] = preview;
+});
+
+for (const viewport of LAPTOPS) {
+  test.describe(`${viewport.width}x${viewport.height}`, () => {
+    test.use({ viewport });
+
+    test("the whole navigation rail can be reached", async ({ page }) => {
+      await page.goto("/");
+      const rail = page.getByRole("complementary", { name: "Sections" });
+      await expect(rail.getByRole("button", { name: "Toggle theme" })).toBeInViewport({ ratio: 1 });
+
+      await rail.getByTitle(/^Runs —/).hover();
+      await page.mouse.wheel(0, 3000);
+      await expect(rail.getByTitle(/^Docs —/)).toBeInViewport({ ratio: 1 });
+    });
+
+    test("the last finding and its Fix button can be reached", async ({ page }) => {
+      await page.goto("/");
+      await page.getByTitle(/^Security —/).click();
+      const rows = page.getByRole("main").getByRole("row");
+      await expect(rows).toHaveCount(manyFindings.length + 1);
+      await expect(rows.nth(1).getByRole("button", { name: /^Fix/ })).toBeInViewport({ ratio: 1 });
+
+      await page.getByRole("main").hover();
+      await page.mouse.wheel(0, 20_000);
+      await expect(rows.last()).toBeInViewport({ ratio: 1 });
+      await expect(rows.last().getByRole("button", { name: /^Fix/ })).toBeInViewport({ ratio: 1 });
+    });
+
+    test("a fix with a long diff stays on screen, from the first row to the last", async ({ page }) => {
+      await page.goto("/");
+      await page.getByTitle(/^Security —/).click();
+      const rows = page.getByRole("main").getByRole("row");
+      await expect(rows).toHaveCount(manyFindings.length + 1);
+
+      const checkRow = async (row: typeof rows) => {
+        await row.getByRole("button", { name: /^Fix/ }).click();
+        const dialog = page.getByRole("dialog");
+        await expect(dialog).toBeInViewport({ ratio: 1 });
+        await dialog.getByRole("button", { name: "Preview fix" }).click();
+        const open = dialog.getByRole("button", { name: "Open fix PR" });
+        await expect(open).toBeAttached();
+        await expect(dialog).toBeInViewport({ ratio: 1 });
+        await dialog.getByText("Dry run —").hover();
+        await page.mouse.wheel(0, 3000);
+        await expect(open).toBeInViewport({ ratio: 1 });
+        await page.mouse.click(5, 5); // outside, to close it
+        await expect(dialog).toHaveCount(0);
+      };
+
+      await checkRow(rows.nth(1));
+      await page.getByRole("main").hover();
+      await page.mouse.wheel(0, 20_000);
+      await expect(rows.last()).toBeInViewport({ ratio: 1 });
+      await checkRow(rows.last());
+    });
+  });
+}
+
+test("a campaign popover on the last row stays on screen", async ({ page, mocks }) => {
+  mocks["GET /deprecations/radar"] = {
+    ...radar,
+    entries: Array.from({ length: 30 }, (_, i) => ({ ...radar.entries[0], id: `entry-${i}` })),
+  };
+  mocks["POST /campaigns"] = {
+    ...preview,
+    targets: Array.from({ length: 40 }, (_, i) => ({ ...preview.targets[0], id: i, repo_id: i })),
+  };
+  await page.goto("/");
+  await page.getByTitle(/^Radar —/).click();
+  const last = page.getByRole("main").getByRole("row").last();
+  await expect(last).toBeAttached();
+  // Bring the last row to the bottom edge, where there is no room below its button.
+  await last.evaluate((row) => row.scrollIntoView({ block: "end" }));
+  await last.getByRole("button", { name: "Fix" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeInViewport({ ratio: 1 });
+  await dialog.getByRole("button", { name: "Preview changes" }).click();
+  await expect(dialog.getByRole("button", { name: "Open 40 PRs" })).toBeInViewport({ ratio: 1 });
+  await expect(dialog).toBeInViewport({ ratio: 1 });
+});
+
+for (const width of [390, 768, 1280]) {
+  test(`nothing is cut off on any tab, ${width}px wide`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto("/");
+    const tabs = page.getByRole("complementary", { name: "Sections" }).locator("nav").getByRole("button");
+    await expect(tabs).not.toHaveCount(0);
+
+    for (const tab of await tabs.all()) {
+      await tab.click();
+      const name = await tab.innerText();
+      await expect(page.locator(".skeleton")).toHaveCount(0);
+      // Content that overflows a box with `overflow: hidden` can't be scrolled to. Text shortened
+      // with an ellipsis is meant to be cut.
+      const cutOff = await page.evaluate(() =>
+        [...document.querySelectorAll<HTMLElement>("body *")]
+          .filter((el) => {
+            const { overflowX, overflowY, textOverflow } = getComputedStyle(el);
+            if (textOverflow === "ellipsis") return false;
+            return (
+              (overflowX === "hidden" && el.scrollWidth > el.clientWidth + 1) ||
+              (overflowY === "hidden" && el.scrollHeight > el.clientHeight + 1)
+            );
+          })
+          .map((el) => el.className),
+      );
+      expect.soft(cutOff, name).toEqual([]);
+    }
+  });
+}
+
+test("the rail fits a 1440x900 screen without scrolling", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await expect(page.getByTitle(/^Docs —/)).toBeInViewport({ ratio: 1 });
+});
+
+test("the App badge fits in the top bar", async ({ page }) => {
+  await page.goto("/");
+  const badge = await page.getByTitle(/^Live fleet —/).boundingBox();
+  expect(badge?.height).toBeLessThan(30);
+});
+
+test("on a narrow window, tables scroll sideways to their last column", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await page.getByTitle(/^Security —/).click();
+  const rows = page.getByRole("main").getByRole("row");
+  await expect(rows).toHaveCount(manyFindings.length + 1);
+  await rows.nth(1).scrollIntoViewIfNeeded();
+  await rows.nth(1).getByRole("cell").first().hover();
+  await page.mouse.wheel(3000, 0);
+  await expect(rows.nth(1).getByRole("button", { name: /^Fix/ })).toBeInViewport({ ratio: 1 });
+});

@@ -153,7 +153,7 @@ export function PolicyTab() {
       {report && (
         <>
           <div className="card scorecard policy-summary">
-            <div className="scorecard-stats" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
+            <div className="scorecard-stats">
               <div className="stat">
                 <span className="stat-label">Workflows evaluated</span>
                 <div className="stat-value">{report.workflows_evaluated}</div>

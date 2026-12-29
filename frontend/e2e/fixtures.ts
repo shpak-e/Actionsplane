@@ -6,14 +6,17 @@ const API = "/api/v1";
 /**
  * `test` with a fake backend. Every test imported from here:
  *
- * - gets its API responses from `mocks.ts`, and is signed in as an admin;
+ * - gets its API responses from `mocks.ts` (see `mocks` below), and is signed in as an admin;
  * - never reaches a real server: only the built app itself is loaded over the network;
  * - fails if the app makes a request nobody mocked, or throws an uncaught error.
  */
-export const test = base.extend<{ problems: string[] }>({
+export const test = base.extend<{ mocks: Record<string, unknown>; problems: string[] }>({
+  /** This test's API responses. Change an entry before `page.goto` to give the test other data. */
+  mocks: async ({}, use) => use({ ...responses }),
+
   /** What went wrong behind the scenes so far. Anything left in here at the end fails the test. */
   problems: [
-    async ({ context, baseURL }, use) => {
+    async ({ context, baseURL, mocks }, use) => {
       const problems: string[] = [];
       // On the context, not the page, so that links opening a new tab are covered too.
       context.on("weberror", (e) => problems.push(`uncaught error: ${e.error().message}`));
@@ -53,8 +56,8 @@ export const test = base.extend<{ problems: string[] }>({
           return route.fulfill({ contentType: "text/css", body: "" });
         }
         const key = `${request.method()} ${url.pathname.replace(API, "")}`;
-        if (url.origin === baseURL && key in responses) {
-          return route.fulfill({ json: responses[key] });
+        if (url.origin === baseURL && key in mocks) {
+          return route.fulfill({ json: mocks[key] });
         }
         problems.push(`request with no mock: ${request.method()} ${request.url()}`);
         return route.abort();
