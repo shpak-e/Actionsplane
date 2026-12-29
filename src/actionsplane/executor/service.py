@@ -18,7 +18,7 @@ from actionsplane.audit.parser import parse_workflow
 from actionsplane.audit.pins import classify, ref_key
 from actionsplane.executor.operations import OPERATIONS, unified_diff
 from actionsplane.github.client import GitHubClient
-from actionsplane.models.enums import PinState
+from actionsplane.models.enums import PinState, TargetStatus
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +87,13 @@ async def _resolve_pin_refs(
                 continue  # proven immutable — don't resolve a SHA, so it won't be rewritten
             key = (u.owner, u.repo, u.ref)
             if key not in resolved:  # same ref via different subpaths resolves once
-                resolved[key] = await gh.get_commit_sha(*key)
+                try:
+                    resolved[key] = await gh.get_commit_sha(*key)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in (404, 422):
+                        raise
+                    name = f"{u.owner}/{u.repo}@{u.ref}"
+                    raise ValueError(f"{name} doesn't exist on GitHub") from exc
     return resolved
 
 
@@ -144,6 +150,13 @@ async def dry_run_repo(
     return edits, accumulated
 
 
+def pull_request_status(pull: dict) -> TargetStatus | None:
+    """What GitHub says became of a PR. None if the answer makes no sense."""
+    if pull.get("merged") or pull.get("merged_at"):  # the list endpoint only has merged_at
+        return TargetStatus.PR_MERGED
+    return {"open": TargetStatus.PR_OPENED, "closed": TargetStatus.PR_CLOSED}.get(pull.get("state"))
+
+
 def _md_inline(s: str) -> str:
     """Neutralize repo-controlled text before it lands in an ActionsPlane-authored PR body (§4 L-3).
 
@@ -161,19 +174,41 @@ async def open_pr_for_edits(
     edits: list[FileEdit],
     *,
     base_branch: str,
+    branch: str,
     operation_id: str,
     rationale: str,
 ) -> dict:
-    """Branch, commit each edit, and open a PR. Returns {"number", "html_url"}."""
-    branch = f"actionsplane/{operation_id}"
+    """Branch, commit each edit, and open a PR. Returns {"number", "html_url"}.
+
+    Safe to repeat after a failure part-way: an existing ``branch`` is continued, and files already
+    committed on it are left alone. The caller checks for an existing PR first.
+    """
     base_sha = await gh.get_ref_sha(owner, repo, base_branch)
     try:
         await gh.create_branch(owner, repo, branch, base_sha)
+        resuming = False
     except httpx.HTTPStatusError as exc:
-        # 422 = ref already exists (a prior attempt); reuse it rather than failing the retry
         if exc.response.status_code != 422:
             raise
+        # 422 = the branch exists (an earlier attempt), or GitHub rejected the name: then this 404s.
+        await gh.get_ref_sha(owner, repo, branch)
+        resuming = True
+    skipped: set[str] = set()
     for edit in edits:
+        blob_sha = edit.blob_sha
+        if resuming:
+            try:
+                current = await gh.get_file(owner, repo, edit.path, ref=branch)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:
+                    raise
+                # Added to the base after our branch was made. Adding it here too would conflict
+                # with that, so it's left for the next campaign.
+                skipped.add(edit.path)
+                continue
+            if current["text"] == edit.new_text:
+                continue
+            blob_sha = current["sha"]
         await gh.put_file(
             owner,
             repo,
@@ -181,10 +216,12 @@ async def open_pr_for_edits(
             text=edit.new_text,
             message=f"ci: {operation_id} — {edit.path}",
             branch=branch,
-            sha=edit.blob_sha,
+            sha=blob_sha,
         )
     lines = [
-        f"- `{_md_inline(e.path)}`: " + "; ".join(_md_inline(c) for c in e.changes) for e in edits
+        f"- `{_md_inline(e.path)}`: " + "; ".join(_md_inline(c) for c in e.changes)
+        for e in edits
+        if e.path not in skipped
     ]
     body = rationale + "\n\n" + "\n".join(lines)
     return await gh.create_pull_request(

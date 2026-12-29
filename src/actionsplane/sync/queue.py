@@ -6,8 +6,11 @@ event for the worker. Connection pooling is handled by arq; we open a pool lazil
 
 from __future__ import annotations
 
+import asyncio
+
 from arq import create_pool
 from arq.connections import ArqRedis, RedisSettings
+from arq.constants import result_key_prefix
 
 from actionsplane.config import get_settings
 from actionsplane.observability import inject_context
@@ -32,3 +35,24 @@ async def enqueue_event(event: str, payload: dict, *, job_id: str | None = None)
     """
     pool = await get_pool()
     await pool.enqueue_job("process_event", event, payload, _trace=inject_context(), _job_id=job_id)
+
+
+# How many repos campaigns may work on at once, across every worker replica. The rest of the
+# worker's slots (``max_jobs``) stay free for webhooks and sweeps.
+CAMPAIGN_LANES = 4
+
+# A web request is waiting for the wake-up, and arq spends 10 s or more on a Redis that's down.
+WAKE_TIMEOUT = 2.0  # seconds
+
+
+async def wake_campaign_lanes(pool: ArqRedis | None = None) -> None:
+    """Make sure the worker looks at the campaign work list. A lane that is already running keeps
+    its job id, so arq drops the duplicate."""
+    async with asyncio.timeout(WAKE_TIMEOUT):
+        pool = pool or await get_pool()
+        job_ids = [f"campaign-lane:{lane}" for lane in range(CAMPAIGN_LANES)]
+        # arq ignores a job id for as long as it stores a result, and it always stores one for a job
+        # it rejected (an older worker that doesn't know lanes yet, or too many retries).
+        await pool.delete(*[result_key_prefix + job_id for job_id in job_ids])
+        for lane, job_id in enumerate(job_ids):
+            await pool.enqueue_job("campaign_lane", lane, _job_id=job_id)

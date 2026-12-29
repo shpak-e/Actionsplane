@@ -17,11 +17,13 @@ The ``audit ... --file`` commands run the parser + audit engine locally and are 
 from __future__ import annotations
 
 import pathlib
+import time
 from collections import Counter
 
 import httpx
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from actionsplane import __version__
@@ -38,6 +40,9 @@ app.add_typer(audit_app, name="audit")
 app.add_typer(campaign_app, name="campaign")
 
 console = Console()
+
+_POLL_SECONDS = 2.0
+_MAX_FAILED_POLLS = 5
 
 _SEVERITY_STYLE = {
     Severity.CRITICAL: "bold red",
@@ -245,47 +250,98 @@ def campaign_preview(
     console.print(f"[dim]{len(targets)} ref(s) would be pinned to commit SHAs.[/]")
 
 
+def _auth() -> dict[str, str]:
+    token = get_settings().api_token
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _api() -> httpx.Client:
+    base = get_settings().api_url.rstrip("/")
+    return httpx.Client(base_url=base, headers=_auth(), timeout=30)
+
+
+def _campaign_or_exit(resp: httpx.Response) -> dict:
+    if resp.is_success:
+        return resp.json()
+    try:
+        detail = resp.json().get("detail")
+    except (ValueError, AttributeError):
+        detail = None
+    console.print(f"[red]The API answered {resp.status_code}:[/] {escape(str(detail or ''))}")
+    raise typer.Exit(1)
+
+
 @campaign_app.command("create")
 def campaign_create(
     name: str = typer.Option(..., help="Campaign name"),
     op: str = typer.Option("pin-shas", help="Operation"),
     repos: str = typer.Option(..., help="Comma-separated repo IDs to target"),
 ) -> None:
-    """Create a bulk-edit campaign via the API (computes dry-run diffs; apply is separate)."""
+    """Create a bulk-edit campaign via the API and wait for its preview (apply is separate).
+
+    The preview runs on the server, so interrupting this command doesn't stop it.
+    """
     repo_ids = [int(r) for r in repos.split(",") if r.strip()]
-    base = get_settings().api_url.rstrip("/")
-    resp = httpx.post(
-        f"{base}/api/v1/campaigns",
-        json={"name": name, "operation": op, "repo_ids": repo_ids},
-        timeout=60,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    console.print(f"Campaign [bold]{data['id']}[/] ({data['status']}) created.")
-    _print_targets(data.get("targets", []))
+    with _api() as api:
+        body = {"name": name, "operation": op, "repo_ids": repo_ids}
+        data = _campaign_or_exit(api.post("/api/v1/campaigns", json=body))
+        console.print(f"Campaign [bold]{data['id']}[/] created, previewing…")
+        data = _wait_for_preview(api, data)
+    _print_campaign(data)
+    if data["status"] == "failed":
+        raise typer.Exit(1)
+
+
+def _wait_for_preview(api: httpx.Client, data: dict) -> dict:
+    url, failures, warned, done = f"/api/v1/campaigns/{data['id']}", 0, False, 0
+    while data["status"] == "pending":
+        time.sleep(_POLL_SECONDS)
+        try:
+            resp = api.get(url, params={"diffs": "false"})
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            failures += 1
+            if failures < _MAX_FAILED_POLLS:
+                continue
+            console.print(
+                f"[red]Lost contact with the API:[/] {escape(str(exc))}\n"
+                "The preview keeps running on the server. Check it with:\n"
+                f"  actionsplane campaign status {data['id']}"
+            )
+            raise typer.Exit(1) from exc
+        data, failures = resp.json(), 0
+        if not data.get("worker_seen", True) and not warned:
+            warned = True
+            console.print("[yellow]The background worker isn't running, so nothing happens yet.[/]")
+        finished = sum(t["status"] not in ("pending", "previewing") for t in data["targets"])
+        if finished > done:
+            done = finished
+            console.print(f"[dim]{done} of {len(data['targets'])} previewed[/]")
+    return data
 
 
 @campaign_app.command("status")
 def campaign_status(campaign_id: int) -> None:
     """Show per-repo PR status for a campaign (via the API)."""
-    base = get_settings().api_url.rstrip("/")
-    resp = httpx.get(f"{base}/api/v1/campaigns/{campaign_id}", timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    console.print(f"Campaign [bold]{data['id']}[/] — {data['name']} ({data['status']})")
-    _print_targets(data.get("targets", []))
+    with _api() as api:
+        url = f"/api/v1/campaigns/{campaign_id}"
+        _print_campaign(_campaign_or_exit(api.get(url, params={"diffs": "false"})))
 
 
-def _print_targets(targets: list[dict]) -> None:
+def _print_campaign(data: dict) -> None:
+    console.print(f"Campaign [bold]{data['id']}[/] — {escape(data['name'])} ({data['status']})")
+    targets = data.get("targets", [])
     if not targets:
         console.print("[dim]No targets.[/]")
         return
     table = Table()
     table.add_column("Repo ID")
     table.add_column("Status")
-    table.add_column("PR")
+    table.add_column("PR / error")
     for t in targets:
-        table.add_row(str(t["repo_id"]), t["status"], t.get("pr_url") or "-")
+        table.add_row(
+            str(t["repo_id"]), t["status"], escape(t.get("pr_url") or t.get("error") or "-")
+        )
     console.print(table)
 
 

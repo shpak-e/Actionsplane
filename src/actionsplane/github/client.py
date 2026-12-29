@@ -17,7 +17,7 @@ import re
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
 
@@ -132,6 +132,37 @@ def _retry_after_delay(raw: str) -> float:
     if not math.isfinite(delay):
         return 0.0
     return max(0.0, min(delay, 60.0))
+
+
+# Longest a rate limit may hold work back. GitHub's own window is an hour.
+_MAX_RATE_LIMIT_WAIT = timedelta(hours=1)
+# What GitHub asks for when it reports a secondary limit without saying how long to wait.
+_DEFAULT_RATE_LIMIT_WAIT = timedelta(minutes=1)
+
+
+def rate_limited_until(exc: Exception) -> datetime | None:
+    """When to try again if GitHub refused a call because of a rate limit; None for anything else.
+
+    A 403 is also how GitHub refuses a missing permission, so one only counts as a rate limit when
+    the response says so (its headers, or its message for a secondary limit).
+    """
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code not in (403, 429):
+        return None
+    headers, now = exc.response.headers, datetime.now(UTC)
+    exhausted = headers.get("x-ratelimit-remaining") == "0"
+    text = exc.response.text.lower()
+    named = "rate limit" in text or "abuse detection" in text
+    if not (exc.response.status_code == 429 or "retry-after" in headers or exhausted or named):
+        return None
+    wait = _DEFAULT_RATE_LIMIT_WAIT
+    try:
+        if "retry-after" in headers:
+            wait = timedelta(seconds=float(headers["retry-after"]))
+        elif exhausted:
+            wait = datetime.fromtimestamp(int(headers["x-ratelimit-reset"]), tz=UTC) - now
+    except (KeyError, ValueError, OSError, OverflowError):
+        pass  # garbled header: the default is what GitHub recommends anyway
+    return now + min(max(wait, timedelta(seconds=1)), _MAX_RATE_LIMIT_WAIT)
 
 
 class GitHubClient:
@@ -402,7 +433,11 @@ class GitHubClient:
         decoded = base64.b64decode(data["content"])
         if len(decoded) > _MAX_FILE_BYTES:  # defensive: trust the bytes, not the reported size
             raise ValueError(f"file {path!r} decoded to {len(decoded)} bytes (> cap)")
-        return {"text": decoded.decode("utf-8"), "sha": data["sha"]}
+        try:
+            text = decoded.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path} isn't UTF-8 text") from exc
+        return {"text": text, "sha": data["sha"]}
 
     async def get_commit_sha(self, owner: str, repo: str, ref: str) -> str:
         """Resolve a tag/branch/ref to its full commit SHA (for pin-to-SHA)."""
@@ -480,6 +515,14 @@ class GitHubClient:
         resp.raise_for_status()
         data = resp.json()
         return {"number": data["number"], "html_url": data["html_url"]}
+
+    async def find_pull_request(self, owner: str, repo: str, *, head: str) -> dict | None:
+        """The newest PR from branch ``head``, open or not, or None if there never was one."""
+        body = await self._get_json(
+            f"{self._repo(owner, repo)}/pulls",
+            params={"head": f"{owner}:{head}", "state": "all"},
+        )
+        return body[0] if isinstance(body, list) and body else None
 
     async def get_pull_request(self, owner: str, repo: str, number: int) -> dict[str, Any]:
         """One PR's state (ETag-cached, so polling an unchanged PR costs no rate budget)."""

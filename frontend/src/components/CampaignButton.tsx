@@ -1,12 +1,14 @@
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { promptForToken } from "../lib/auth";
-import { operationLabel } from "../lib/labels";
+import { plural, tally } from "../lib/campaign";
+import { operationLabel, targetStatusLabel } from "../lib/labels";
 import { placePopover } from "../lib/popover";
+import { lastRefusal, useCampaign, useCampaignAction } from "../hooks/useCampaign";
 import { useRepos } from "../hooks/useRepos";
 import { useWriteGate } from "../hooks/useWriteGate";
+import { CampaignProgress } from "./CampaignProgress";
 import { ExternalLink, IconArrowRight, IconCheck, IconExternal, IconX } from "./ui";
 
 /**
@@ -34,39 +36,38 @@ export function CampaignButton({
   const btnRef = useRef<HTMLButtonElement>(null);
   const gate = useWriteGate();
   const { byId } = useRepos();
-  const qc = useQueryClient();
 
   // Identity of what a dry run would target. The parent re-renders with new repoIds/params as the
   // user edits a policy or the radar refreshes; a preview computed for the old inputs must not be
   // shown (or applied) for the new ones.
   const inputsKey = JSON.stringify([name, operation, repoIds, params ?? null]);
 
-  const create = useMutation({
+  const create = useCampaignAction(
     // The key rides along as the mutation variable so `create.variables` records which inputs the
     // result belongs to; the closure reads the same render's values.
-    mutationFn: (_key: string) => api.createCampaign({ name, operation, repo_ids: repoIds, params }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["campaigns"] }),
-  });
-  const apply = useMutation({
-    mutationFn: (id: number) => api.applyCampaign(id),
-    onSuccess: () => {
-      for (const k of ["findings", "scorecard", "drift", "campaigns"]) qc.invalidateQueries({ queryKey: [k] });
-    },
-  });
+    (_key: string) => api.createCampaign({ name, operation, repo_ids: repoIds, params }),
+  );
+  const apply = useCampaignAction((id: number) => api.applyCampaign(id));
+  const retry = useCampaignAction((id: number) => api.retryCampaign(id));
 
   // Inputs changed → drop the old preview/apply result (the guard below covers the render before
   // this effect runs).
   const { reset: resetCreate } = create;
   const { reset: resetApply } = apply;
+  const { reset: resetRetry } = retry;
   useEffect(() => {
     resetCreate();
     resetApply();
-  }, [inputsKey, resetCreate, resetApply]);
+    resetRetry();
+  }, [inputsKey, resetCreate, resetApply, resetRetry]);
 
   const fresh = create.variables === inputsKey;
   const created = fresh ? create.data : undefined;
-  const campaign = (fresh ? apply.data : undefined) ?? created;
-  const ready = (created?.targets ?? []).filter((t) => t.status === "dry-run-ok" && t.diff_preview);
+  const latest = useCampaign(created?.id ?? null);
+  const campaign = created && (latest.data ?? created);
+  const t = campaign && tally(campaign);
+  const failed = t ? t.previewFailed + t.prFailed : 0;
+  const refusal = lastRefusal(apply, retry);
 
   function open() {
     const r = btnRef.current?.getBoundingClientRect();
@@ -102,7 +103,7 @@ export function CampaignButton({
                 {operationLabel(operation)} · {repoIds.length} repo{repoIds.length === 1 ? "" : "s"}
               </div>
 
-              {!created && (
+              {!campaign && (
                 <>
                   <p className="settings-hint">
                     Preview computes the per-repo diffs as a dry run — nothing is written to GitHub
@@ -114,7 +115,7 @@ export function CampaignButton({
                     onClick={() => create.mutate(inputsKey)}
                   >
                     {create.isPending
-                      ? "Computing dry-run diffs…"
+                      ? "Starting the preview…"
                       : fresh && create.isError
                         ? "Retry preview"
                         : "Preview changes"}
@@ -127,14 +128,24 @@ export function CampaignButton({
                 </div>
               )}
 
-              {created && (
+              {campaign && t && (
                 <>
-                  <p className="settings-hint">
-                    {ready.length} of {created.targets.length} repo
-                    {created.targets.length === 1 ? "" : "s"} have changes to apply.
-                  </p>
+                  {t.active ? (
+                    <CampaignProgress
+                      campaign={campaign}
+                      stale={latest.isError}
+                      hint="It keeps going if you close this. Follow it on the Campaigns tab."
+                    />
+                  ) : (
+                    t.opened + t.prFailed === 0 && (
+                      <p className="settings-hint">
+                        {t.ready} of {plural(campaign.targets.length, "repo")} have changes to apply
+                        {t.previewFailed > 0 && `, ${t.previewFailed} couldn't be previewed`}.
+                      </p>
+                    )
+                  )}
                   <ul className="campaign-targets">
-                    {campaign!.targets.map((t) => {
+                    {campaign.targets.map((t) => {
                       const repo = byId.get(t.repo_id);
                       const nm = repo ? `${repo.owner}/${repo.name}` : `#${t.repo_id}`;
                       return (
@@ -144,36 +155,50 @@ export function CampaignButton({
                             <ExternalLink href={t.pr_url}>
                               PR #{t.pr_number} <IconExternal />
                             </ExternalLink>
-                          ) : t.error ? (
-                            <span className="ct-err mono">{t.error.slice(0, 40)}</span>
-                          ) : t.diff_preview ? (
+                          ) : t.status !== "dry-run-ok" ? (
+                            <span className="subtle mono">
+                              {targetStatusLabel(t.status)}
+                            </span>
+                          ) : t.has_diff ? (
                             <span className="ct-ok mono">ready</span>
                           ) : (
                             <span className="subtle mono">no change</span>
                           )}
+                          {t.error && <span className="ct-err">{t.error}</span>}
                         </li>
                       );
                     })}
                   </ul>
 
-                  {!apply.data && ready.length > 0 && (
+                  {t.ready > 0 && !t.active && (
                     <button
                       className="btn sm primary"
                       disabled={apply.isPending || !gate.ok}
                       title={gate.reason ?? undefined}
-                      onClick={() => apply.mutate(created.id)}
+                      onClick={() => apply.mutate(campaign.id)}
                     >
-                      <IconArrowRight /> {apply.isPending ? "Opening PRs…" : `Open ${ready.length} PR${ready.length === 1 ? "" : "s"}`}
+                      <IconArrowRight /> Open {plural(t.ready, "PR")}
                     </button>
                   )}
-                  {apply.isError && (
-                    <div className="toast err">
-                      <IconX /> {(apply.error as Error).message}
+                  {!t.active && t.opened + t.prFailed > 0 && (
+                    <div className={`toast ${t.prFailed ? "err" : "ok"}`}>
+                      {t.prFailed ? <IconX /> : <IconCheck />} {plural(t.opened, "PR")} opened
+                      {t.prFailed > 0 && `, ${t.prFailed} failed`}
                     </div>
                   )}
-                  {apply.data && (
-                    <div className="toast ok">
-                      <IconCheck /> Opened {apply.data.targets.filter((t) => t.pr_url).length} PR(s).
+                  {failed > 0 && !t.active && (
+                    <button
+                      className="btn sm"
+                      disabled={retry.isPending || !gate.ok}
+                      title={gate.reason ?? undefined}
+                      onClick={() => retry.mutate(campaign.id)}
+                    >
+                      Retry {failed} failed
+                    </button>
+                  )}
+                  {refusal && (
+                    <div className="toast err">
+                      <IconX /> {refusal}
                     </div>
                   )}
                 </>

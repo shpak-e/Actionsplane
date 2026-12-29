@@ -475,6 +475,8 @@ class CampaignCreate(BaseModel):
     def _dedupe_repo_ids(cls, v: list[int]) -> list[int]:
         # A repeated id would create a duplicate target and a duplicate PR attempt.
         v = list(dict.fromkeys(v))
+        if not v:
+            raise ValueError("a campaign needs at least one repo")
         if len(v) > 5000:
             raise ValueError("at most 5000 repo_ids per campaign")
         return v
@@ -496,7 +498,9 @@ class CampaignTargetOut(BaseModel):
     pr_number: int | None
     pr_url: str | None
     diff_preview: str | None
+    has_diff: bool  # true even when the diff itself was left out
     error: str | None
+    retry_at: datetime | None = None  # set while a waiting repo is held back by GitHub's rate limit
 
 
 class CampaignRepoProgress(BaseModel):
@@ -523,6 +527,8 @@ class CampaignOut(BaseModel):
     status: str
     created_at: datetime | None = None
     targets: list[CampaignTargetOut] = []
+    # False when the campaign is waiting for a background worker and none is running.
+    worker_seen: bool = True
     verification: CampaignVerification | None = None
 
 

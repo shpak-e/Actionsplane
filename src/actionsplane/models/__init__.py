@@ -6,6 +6,7 @@ from actionsplane.models.enums import (
     FindingType,
     PinState,
     Severity,
+    TargetStatus,
 )
 from actionsplane.models.workflow import Job, Step, Workflow
 
@@ -17,5 +18,6 @@ __all__ = [
     "PinState",
     "Severity",
     "Step",
+    "TargetStatus",
     "Workflow",
 ]

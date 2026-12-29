@@ -53,7 +53,7 @@ from actionsplane.db.models import (
     WriteAuditLog,
 )
 from actionsplane.metrics.compute import percentile
-from actionsplane.models.enums import CampaignStatus, FindingType
+from actionsplane.models.enums import FindingType, TargetStatus
 
 # Postgres caps a statement at 65,535 bind parameters; an ``IN (...)`` over a whole fleet's worth
 # of ids can approach that. Chunk id lists well under the ceiling and union the results in Python
@@ -829,9 +829,7 @@ async def list_unmerged_pr_targets(session: AsyncSession) -> list[tuple[Campaign
         select(CampaignTarget, Repo)
         .join(Repo, Repo.id == CampaignTarget.repo_id)
         .where(
-            CampaignTarget.status.in_(
-                [CampaignStatus.PR_OPENED.value, CampaignStatus.PR_CLOSED.value]
-            ),
+            CampaignTarget.status.in_([TargetStatus.PR_OPENED.value, TargetStatus.PR_CLOSED.value]),
             CampaignTarget.pr_number.is_not(None),
             Repo.watched.is_(True),
         )
@@ -1236,6 +1234,25 @@ async def claim_lease(
     result = await session.execute(stmt)
     await session.commit()
     return result.rowcount == 1
+
+
+# How the API knows a worker is running. Renewed every minute (``worker.campaign_pump``).
+_WORKER_HEARTBEAT = "worker:heartbeat"
+
+
+async def beat_worker_heartbeat(session: AsyncSession) -> None:
+    # One fixed holder: any replica being alive is enough.
+    await claim_lease(
+        session, name=_WORKER_HEARTBEAT, holder="worker", ttl_seconds=180, refresh=True
+    )
+
+
+async def worker_seen(session: AsyncSession) -> bool:
+    """True if a background worker was alive in the last three minutes."""
+    stmt = select(Lease.name).where(
+        Lease.name == _WORKER_HEARTBEAT, Lease.expires_at > datetime.now(UTC)
+    )
+    return (await session.scalar(stmt)) is not None
 
 
 async def prune_run_payloads(

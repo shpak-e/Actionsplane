@@ -70,7 +70,8 @@ function Guide() {
       <p>
         Fix buttons in Security, Radar and Policy all create <strong>campaigns</strong>. A campaign
         first computes a dry-run diff per repo (no writes); you review it, then <em>Apply</em> opens
-        one pull request per repo reusing the exact reviewed changes. Bulk edits require{" "}
+        one pull request per repo. Both run in the background, so you can leave the page, stop a
+        campaign, or retry the repos that failed. Opening pull requests requires{" "}
         <code>ACTIONSPLANE_BULK_EDITS_ENABLED=true</code> on the server plus an operate token.
       </p>
 

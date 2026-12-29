@@ -399,8 +399,12 @@ export interface CampaignTarget {
   status: string;
   pr_number: number | null;
   pr_url: string | null;
+  /** Null when the server left it out: check `has_diff`, and load it with `api.campaignTarget`. */
   diff_preview: string | null;
+  has_diff: boolean;
   error: string | null;
+  /** Set while GitHub's rate limit holds this repo back. */
+  retry_at: string | null;
 }
 
 export interface CampaignRepoProgress {
@@ -424,6 +428,8 @@ export interface Campaign {
   status: string;
   created_at: string | null;
   targets: CampaignTarget[];
+  /** False when it is waiting for a background worker and none is running. */
+  worker_seen: boolean;
   verification: CampaignVerification | null;
 }
 

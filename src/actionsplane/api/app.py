@@ -18,6 +18,7 @@ import httpx
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from jwt import PyJWTError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
@@ -96,10 +97,12 @@ from actionsplane.audit.scorecard import build_scorecard
 from actionsplane.audit.service import audit_repo
 from actionsplane.config import get_settings
 from actionsplane.db.base import get_session, get_sessionmaker
+from actionsplane.db.models import Campaign, CampaignTarget
 from actionsplane.db.repository import (
     campaign_target_counts,
     campaign_verification,
     campaign_verification_counts,
+    clear_notified,
     count_api_tokens,
     count_open_findings,
     count_open_findings_grouped,
@@ -136,14 +139,16 @@ from actionsplane.db.repository import (
     snapshot_campaign_findings,
     upsert_installation,
     upsert_template,
+    worker_seen,
     workflow_ids_with_open_finding,
 )
 from actionsplane.drift.binding_service import drift_detail
 from actionsplane.events import subscribe
 from actionsplane.events.bus import SubscriberLimit, at_capacity
 from actionsplane.events.tickets import TICKET_TTL_SECONDS, mint_ticket, redeem_ticket
+from actionsplane.executor import campaign_queue
 from actionsplane.executor.actions import rerun_run
-from actionsplane.executor.campaigns import apply_campaign, run_dry_run
+from actionsplane.executor.campaigns import campaign_alert_key, require_bulk_edits
 from actionsplane.executor.operations import OPERATION_FINDING_TYPES, OPERATIONS
 from actionsplane.github.client import GitHubClient
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
@@ -156,6 +161,7 @@ from actionsplane.governance.posture import (
 from actionsplane.governance.service import require_check_fleet
 from actionsplane.metrics import summarize_runs
 from actionsplane.metrics.cost_advice import cost_suggestions
+from actionsplane.models.enums import TargetStatus
 from actionsplane.notifications import EVENT_TYPES
 from actionsplane.notifications import send_test as send_test_notification
 from actionsplane.notifications.service import safe_error, validate_destination
@@ -166,6 +172,7 @@ from actionsplane.policy import Policy
 from actionsplane.policy.service import simulate_policy
 from actionsplane.relations import build_pipeline_graph
 from actionsplane.reporting import build_campaign_evidence, evidence_zip
+from actionsplane.sync.queue import wake_campaign_lanes
 
 log = logging.getLogger(__name__)
 
@@ -1073,7 +1080,29 @@ async def add_binding(
     return BindingOut.model_validate(binding, from_attributes=True)
 
 
-async def _campaign_out(session: AsyncSession, campaign) -> CampaignOut:
+_UNFINISHED = {
+    s.value for waiting, running in campaign_queue.RUNNING.items() for s in (waiting, running)
+}
+
+
+def _target_out(target: CampaignTarget, *, diff: bool = True) -> CampaignTargetOut:
+    waiting = target.status in (TargetStatus.PENDING.value, TargetStatus.QUEUED.value)
+    return CampaignTargetOut(
+        id=target.id,
+        repo_id=target.repo_id,
+        status=target.status,
+        pr_number=target.pr_number,
+        pr_url=target.pr_url,
+        diff_preview=target.diff_preview if diff else None,
+        has_diff=target.diff_preview is not None,
+        error=target.error,
+        retry_at=target.retry_at if waiting else None,
+    )
+
+
+async def _campaign_out(
+    session: AsyncSession, campaign: Campaign, *, diffs: bool = True
+) -> CampaignOut:
     targets = await list_targets(session, campaign_id=campaign.id)
     verification = await _campaign_verification_out(session, campaign.id)
     return CampaignOut(
@@ -1082,7 +1111,8 @@ async def _campaign_out(session: AsyncSession, campaign) -> CampaignOut:
         operation=campaign.operation,
         status=campaign.status,
         created_at=campaign.created_at,
-        targets=[CampaignTargetOut.model_validate(t, from_attributes=True) for t in targets],
+        targets=[_target_out(t, diff=diffs) for t in targets],
+        worker_seen=not any(t.status in _UNFINISHED for t in targets) or await worker_seen(session),
         verification=verification,
     )
 
@@ -1149,14 +1179,17 @@ async def create_campaign_endpoint(
     session: AsyncSession = Depends(get_session),
     actor: str = Depends(require_configured_operate),
 ) -> CampaignOut:
-    """Create a bulk-edit campaign and immediately compute its dry-run diffs (no writes)."""
+    """Create a bulk-edit campaign. The worker previews each repo in the background (no writes)."""
     if body.operation not in OPERATIONS:
         raise HTTPException(422, f"unknown operation {body.operation!r}")
+    _require_github_app()
+    # "resolved" is where we keep the commits tags were pinned to. Callers don't get to choose them.
+    params = {k: v for k, v in (body.params or {}).items() if k != "resolved"} or None
     campaign = await create_campaign(
         session,
         name=body.name,
         operation=body.operation,
-        params=body.params,
+        params=params,
         repo_ids=body.repo_ids,
         created_by="api",
     )
@@ -1181,8 +1214,17 @@ async def create_campaign_endpoint(
         },
     )
     await session.commit()
-    await run_dry_run(session, campaign)
+    await _wake_worker()
     return await _campaign_out(session, campaign)
+
+
+async def _wake_worker() -> None:
+    """Ask the worker to start now. The request is already saved, and the worker looks for due work
+    every minute anyway, so a Redis error only delays it."""
+    try:
+        await wake_campaign_lanes()
+    except Exception:
+        log.warning("couldn't wake the worker; it will pick the campaign up itself", exc_info=True)
 
 
 @router.post("/campaigns/{campaign_id}/apply", response_model=CampaignOut)
@@ -1191,35 +1233,119 @@ async def apply_campaign_endpoint(
     session: AsyncSession = Depends(get_session),
     actor: str = Depends(require_configured_operate),
 ) -> CampaignOut:
-    """Open PRs for the campaign. Requires bulk edits enabled (human-triggered)."""
+    """Queue a PR for every previewed repo that has changes. Requires bulk edits enabled.
+
+    The worker opens them in the background. Applying a campaign that is already running, or has
+    nothing left to open, does nothing."""
+    campaign = await _campaign_or_404(session, campaign_id)
+    await _require_bulk_edits(session)
+    _require_github_app()
+    try:
+        queued = await campaign_queue.queue_prs(session, campaign_id)
+    except campaign_queue.PreviewsRunningError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if queued:
+        await _campaign_requested(session, actor, campaign_id, "apply", {"repos": queued})
+    return await _campaign_out(session, campaign)
+
+
+@router.post("/campaigns/{campaign_id}/retry", response_model=CampaignOut)
+async def retry_campaign_endpoint(
+    campaign_id: int,
+    session: AsyncSession = Depends(get_session),
+    actor: str = Depends(require_configured_operate),
+) -> CampaignOut:
+    """Queue every failed repo again: a failed preview is previewed, a failed PR is opened. Bulk
+    edits are only required for the second kind."""
+    campaign = await _campaign_or_404(session, campaign_id)
+    _require_github_app()
+    previews, prs = await campaign_queue.queue_retry(session, campaign_id)
+    if prs:
+        await _require_bulk_edits(session)
+    if previews or prs:
+        await _campaign_requested(
+            session, actor, campaign_id, "retry", {"previews": previews, "prs": prs}
+        )
+    return await _campaign_out(session, campaign)
+
+
+@router.post("/campaigns/{campaign_id}/stop", response_model=CampaignOut)
+async def stop_campaign_endpoint(
+    campaign_id: int,
+    session: AsyncSession = Depends(get_session),
+    actor: str = Depends(require_configured_operate),
+) -> CampaignOut:
+    """Stop the repos that are still waiting. PRs that are already open stay open."""
+    campaign = await _campaign_or_404(session, campaign_id)
+    stopped = await campaign_queue.stop(session, campaign_id)
+    if stopped is not None:
+        await _campaign_requested(session, actor, campaign_id, "stop", {"repos": stopped})
+    return await _campaign_out(session, campaign)
+
+
+async def _campaign_or_404(session: AsyncSession, campaign_id: int) -> Campaign:
     campaign = await get_campaign(session, campaign_id)
     if campaign is None:
         raise HTTPException(404, "campaign not found")
+    return campaign
+
+
+async def _require_bulk_edits(session: AsyncSession) -> None:
     try:
-        await apply_campaign(session, campaign)
+        await require_bulk_edits(session)
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
-    targets = await list_targets(session, campaign_id=campaign.id)
+
+
+def _require_github_app() -> None:
+    """Report a missing or broken GitHub App now, not later as an error on every repo."""
+    try:
+        app_jwt()
+    except (RuntimeError, OSError, ValueError, PyJWTError) as exc:
+        log.warning("GitHub App is unusable", exc_info=True)
+        broken = "the GitHub App's private key can't be used"
+        raise HTTPException(503, str(exc) if isinstance(exc, RuntimeError) else broken) from exc
+
+
+async def _campaign_requested(
+    session: AsyncSession, actor: str, campaign_id: int, action: str, detail: dict
+) -> None:
+    """Save what someone asked for, in one commit with its audit entry, then wake the worker."""
+    if action != "stop":  # a new round of work may alert again when it finishes
+        await clear_notified(session, [campaign_alert_key(campaign_id)])
     await record_write_audit(
         session,
         actor=actor,
-        action="campaign.apply",
-        target=f"campaign:{campaign.id}",
-        detail={"pr_urls": [t.pr_url for t in targets if t.pr_url]},
+        action=f"campaign.{action}",
+        target=f"campaign:{campaign_id}",
+        detail=detail,
     )
     await session.commit()
-    return await _campaign_out(session, campaign)
+    if action != "stop":
+        await _wake_worker()
 
 
 @router.get("/campaigns/{campaign_id}", response_model=CampaignOut)
 async def get_campaign_endpoint(
     campaign_id: int,
+    diffs: bool = Query(True, description="false leaves the diffs out, for cheap polling"),
     session: AsyncSession = Depends(get_session),
 ) -> CampaignOut:
-    campaign = await get_campaign(session, campaign_id)
-    if campaign is None:
-        raise HTTPException(404, "campaign not found")
-    return await _campaign_out(session, campaign)
+    campaign = await _campaign_or_404(session, campaign_id)
+    return await _campaign_out(session, campaign, diffs=diffs)
+
+
+@router.get("/campaigns/{campaign_id}/targets/{target_id}", response_model=CampaignTargetOut)
+async def get_campaign_target_endpoint(
+    campaign_id: int,
+    target_id: int,
+    session: AsyncSession = Depends(get_session),
+) -> CampaignTargetOut:
+    """One repo of a campaign, with its diff."""
+    target = await session.get(CampaignTarget, target_id)
+    if target is None or target.campaign_id != campaign_id:
+        raise HTTPException(404, "campaign target not found")
+    return _target_out(target)
 
 
 @router.get("/campaigns/{campaign_id}/export")

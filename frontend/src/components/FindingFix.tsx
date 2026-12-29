@@ -1,13 +1,15 @@
 import { type CSSProperties, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { promptForToken } from "../lib/auth";
+import { waitReason } from "../lib/campaign";
 import { operationLabel } from "../lib/labels";
 import { placePopover } from "../lib/popover";
+import { lastRefusal, useCampaign, useCampaignAction, useTargetDiff } from "../hooks/useCampaign";
 import { useWriteGate } from "../hooks/useWriteGate";
 import {
   DiffBlock,
+  ErrorBanner,
   ExternalLink,
   IconArrowRight,
   IconCheck,
@@ -83,35 +85,33 @@ export function FindingFix({ finding }: { finding: Finding }) {
   const [pos, setPos] = useState<CSSProperties | null>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
   const gate = useWriteGate();
-  const qc = useQueryClient();
 
   const info = REMEDIATION[finding.finding_type] ?? {
     title: "Manual remediation",
     steps: "Review this finding and apply the appropriate fix in the workflow file.",
   };
 
-  // Step 1 — dry run, on explicit "Preview fix". Creating a campaign computes the diff server-side
-  // and writes nothing to GitHub, but it does persist a campaign (listed on the Campaigns tab).
-  const preview = useMutation({
-    mutationFn: () =>
-      api.createCampaign({
-        name: `fix ${finding.finding_type} · repo ${finding.repo_id}`,
-        operation: info.op as string,
-        repo_ids: [finding.repo_id],
-      }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["campaigns"] }),
-  });
-  // Step 2 — the write, on explicit confirm.
-  const apply = useMutation({
-    mutationFn: (id: number) => api.applyCampaign(id),
-    onSuccess: () => {
-      for (const k of ["findings", "scorecard", "campaigns"]) qc.invalidateQueries({ queryKey: [k] });
-    },
-  });
+  // Step 1 — dry run, on explicit "Preview fix". The worker computes the diff in the background and
+  // writes nothing to GitHub, but it does persist a campaign (listed on the Campaigns tab).
+  const preview = useCampaignAction(() =>
+    api.createCampaign({
+      name: `fix ${finding.finding_type} · repo ${finding.repo_id}`,
+      operation: info.op as string,
+      repo_ids: [finding.repo_id],
+    }),
+  );
+  const campaignId = preview.data?.id ?? null;
+  const latest = useCampaign(campaignId);
+  const target = (latest.data ?? preview.data)?.targets[0];
+  const diff = useTargetDiff(campaignId, target?.id ?? null, target?.has_diff ?? false);
+  // Step 2 — the write, on explicit confirm. Retry repeats whichever step failed.
+  const apply = useCampaignAction((id: number) => api.applyCampaign(id));
+  const retry = useCampaignAction((id: number) => api.retryCampaign(id));
 
-  const target = (apply.data ?? preview.data)?.targets.find((t) => t.repo_id === finding.repo_id);
-  const diff = preview.data?.targets.find((t) => t.repo_id === finding.repo_id)?.diff_preview ?? null;
-  const canApply = !!diff && !apply.data;
+  const working = target != null && ["pending", "previewing"].includes(target.status);
+  const opening = target != null && ["queued", "opening"].includes(target.status);
+  const reason = latest.data ? waitReason(latest.data) : null;
+  const refusal = lastRefusal(preview, apply, retry);
 
   // A FIXED-position popover, so the scrolling table can't clip it.
   function toggle() {
@@ -167,55 +167,70 @@ export function FindingFix({ finding }: { finding: Finding }) {
                     <>
                       {/* Only offered when the write could actually go through — otherwise the
                           preview is a tease (and an orphan campaign). */}
-                      {!preview.data && (
+                      {(!target || working) && (
                         <button
                           className="btn sm"
-                          disabled={preview.isPending}
-                          onClick={() => preview.mutate()}
+                          disabled={preview.isPending || working}
+                          onClick={() => preview.mutate(undefined)}
                           title="Compute the exact diff (dry run — nothing is written to GitHub)"
                         >
-                          {preview.isPending
-                            ? "Computing dry-run diff…"
+                          {preview.isPending || working
+                            ? "Working out the change…"
                             : preview.isError
                               ? "Retry preview"
                               : "Preview fix"}
                         </button>
                       )}
-                      {preview.isError && (
-                        <div className="toast err">
-                          <IconX /> {(preview.error as Error).message}
-                        </div>
+                      {target?.status === "dry-run-ok" && !target.has_diff && (
+                        <p className="settings-hint">
+                          Nothing to change in this repo. It may already be fixed.
+                        </p>
                       )}
-                      {preview.data && !diff && (
-                        <div className="toast err">
-                          <IconX />{" "}
-                          {target?.error ?? "Nothing to change in this repo — the dry run produced no diff."}
-                        </div>
-                      )}
-                      {diff && (
+                      {diff.data && (
                         <>
                           <p className="settings-hint subtle">
                             Dry run — this is exactly what the pull request will change:
                           </p>
-                          <DiffBlock text={diff} className="diff-pop" />
+                          <DiffBlock text={diff.data} className="diff-pop" />
                         </>
                       )}
-                      {canApply && (
+                      {target?.has_diff && diff.isPending && (
+                        <p className="settings-hint">Loading the diff…</p>
+                      )}
+                      {diff.isError && (
+                        <>
+                          <ErrorBanner error={diff.error} />
+                          <button
+                            className="btn sm"
+                            disabled={diff.isFetching}
+                            onClick={() => void diff.refetch()}
+                          >
+                            Load the diff again
+                          </button>
+                        </>
+                      )}
+                      {diff.data && target && ["dry-run-ok", "stopped"].includes(target.status) && (
                         <button
                           className="btn sm primary"
                           disabled={apply.isPending}
-                          onClick={() => apply.mutate(preview.data!.id)}
+                          onClick={() => apply.mutate(campaignId!)}
                           title="Open a pull request with the diff above"
                         >
-                          <IconArrowRight /> {apply.isPending ? "Opening PR…" : "Open fix PR"}
+                          <IconArrowRight /> Open fix PR
                         </button>
                       )}
-                      {apply.isError && (
-                        <div className="toast err">
-                          <IconX /> {(apply.error as Error).message}
-                        </div>
+                      {opening && (
+                        <button className="btn sm primary" disabled>
+                          Opening PR…
+                        </button>
                       )}
-                      {apply.data && target?.pr_url && (
+                      {reason && <p className="settings-hint">{reason}</p>}
+                      {(working || opening) && latest.isError && (
+                        <p className="settings-hint" role="status">
+                          Can't get the latest progress. Still trying…
+                        </p>
+                      )}
+                      {target?.pr_url && (
                         <div className="toast ok">
                           <IconCheck />{" "}
                           <ExternalLink href={target.pr_url}>
@@ -223,9 +238,23 @@ export function FindingFix({ finding }: { finding: Finding }) {
                           </ExternalLink>
                         </div>
                       )}
-                      {apply.data && !target?.pr_url && (
+                      {target && (target.error || (target.status === "stopped" && !target.has_diff)) && (
+                        <>
+                          <div className="toast err">
+                            <IconX /> {target.error ?? "The preview was stopped."}
+                          </div>
+                          <button
+                            className="btn sm"
+                            disabled={retry.isPending}
+                            onClick={() => retry.mutate(campaignId!)}
+                          >
+                            Try again
+                          </button>
+                        </>
+                      )}
+                      {refusal && (
                         <div className="toast err">
-                          <IconX /> {target?.error ?? "No PR was opened (nothing to change, or a conflict)."}
+                          <IconX /> {refusal}
                         </div>
                       )}
                     </>

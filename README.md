@@ -43,7 +43,7 @@ Existing tools each cover a fragment: scanners find problems in one repo, bots b
 
 **📐 Drift** — register a canonical workflow template, bind repos to it, and get structural AST diffs (identical → minor → content → structural) instead of noisy text diffs. See exactly which of 120 repos diverged from the golden release workflow, and how badly.
 
-**🔧 Fix** — bulk **campaigns**: pick an operation (e.g. *pin every action to its commit SHA*), preview a per-repo **dry-run diff**, then apply — ActionsPlane opens a branch + PR per repo with comment- and format-preserving YAML edits (`ruamel` round-trip). Apply is double-gated (opt-in flag + operate token), reuses the dry-run-resolved SHAs so the reviewed diff is exactly what lands, and every write is recorded in an append-only audit log. Each target then tracks its PR through to merged or closed.
+**🔧 Fix** — bulk **campaigns**: pick an operation (e.g. *pin every action to its commit SHA*), preview a per-repo **dry-run diff**, then apply — ActionsPlane opens a branch + PR per repo with comment- and format-preserving YAML edits (`ruamel` round-trip). Apply is double-gated (opt-in flag + operate token), reuses the dry-run-resolved SHAs so the reviewed diff is exactly what lands, and every write is recorded in an append-only audit log. Campaigns run in the background worker, one repo at a time in up to four parallel lanes: you see progress as it happens, can **Stop** or **Retry failed**, and a rate limit or a restart only makes it take longer. Each target then tracks its PR through to merged or closed.
 
 **✅ Verified-closed** — a campaign doesn't just open PRs, it **proves the fix landed**. At create it snapshots the findings it targets; after the PRs merge, re-auditing the repos confirms which are actually resolved — the campaign reports *"resolved 41/47"* with a per-repo breakdown, so you can see fleet posture move, not just PR counts. **Export evidence** downloads a tamper-evident compliance bundle (printable HTML report + machine-readable JSON + SHA-256 manifest) for any campaign.
 
@@ -120,7 +120,7 @@ To ingest **real repositories**, create a GitHub App and install it on the repos
 actionsplane audit local .                          # scan a local repo, CI-gate friendly
 actionsplane audit all                              # fleet audit via the API
 actionsplane campaign preview --op pin-shas --file  # what would change, before anything changes
-actionsplane campaign create / status               # run the campaign
+actionsplane campaign create / status               # create one, wait for its preview, check on it
 ```
 
 ## Deploy

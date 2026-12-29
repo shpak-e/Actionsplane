@@ -9,6 +9,37 @@ export const OPERATION_LABEL: Record<string, string> = {
   "sync-template": "Sync to canonical template",
 };
 
+const CAMPAIGN_STATUS_LABEL: Record<string, string> = {
+  pending: "Previewing",
+  "dry-run-ok": "Ready",
+  applying: "Opening PRs",
+  applied: "Applied",
+  stopped: "Stopped",
+  failed: "Failed",
+};
+
+/** One repo of a campaign. The same word can mean something else for the campaign as a whole. */
+const TARGET_STATUS_LABEL: Record<string, string> = {
+  pending: "Waiting",
+  previewing: "Previewing",
+  "dry-run-ok": "Ready",
+  queued: "Waiting",
+  opening: "Opening PR",
+  "pr-opened": "PR opened",
+  "pr-merged": "PR merged",
+  "pr-closed": "PR closed",
+  failed: "Preview failed",
+  conflict: "PR failed",
+  stopped: "Stopped",
+};
+
+const spaced = (raw: string) => raw.replace(/-/g, " ");
+
+export const campaignStatusLabel = (status: string) =>
+  CAMPAIGN_STATUS_LABEL[status] ?? spaced(status);
+
+export const targetStatusLabel = (status: string) => TARGET_STATUS_LABEL[status] ?? spaced(status);
+
 export function operationLabel(op: string): string {
   return OPERATION_LABEL[op] ?? op.replace(/-/g, " ");
 }
