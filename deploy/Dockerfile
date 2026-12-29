@@ -1,6 +1,6 @@
 # Image for the Python services. The compose file overrides `command:` to select which
 # process runs (api / ingestor / worker / migrate); the default is the API.
-FROM python:3.12-slim AS base
+FROM python:3.15-slim AS base
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 
 # uv, version-pinned. Must be new enough to read uv.lock's format (lock `revision = 3`).

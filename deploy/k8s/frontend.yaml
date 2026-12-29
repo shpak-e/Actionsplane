@@ -27,7 +27,7 @@ spec:
       labels:
         app: actionsplane-frontend
     spec:
-      # uid/gid 101 = the `nginx` user baked into nginxinc/nginx-unprivileged.
+      # uid/gid 101 = the `nginx` user baked into nginx/nginx-unprivileged.
       securityContext:
         runAsNonRoot: true
         runAsUser: 101

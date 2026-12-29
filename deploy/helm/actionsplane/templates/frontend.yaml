@@ -33,7 +33,7 @@ spec:
         app.kubernetes.io/component: frontend
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
-      # uid/gid 101 = the `nginx` user baked into nginxinc/nginx-unprivileged.
+      # uid/gid 101 = the `nginx` user baked into nginx/nginx-unprivileged.
       securityContext: { runAsNonRoot: true, runAsUser: 101, runAsGroup: 101 }
       containers:
         - name: frontend

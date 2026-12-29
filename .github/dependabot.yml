@@ -45,8 +45,9 @@ updates:
 
   # FROM base images in the Dockerfiles (python / node / nginx-unprivileged), grouped into one weekly
   # PR. Review line bumps by hand — a python or node bump changes the runtime the lockfiles were
-  # tested on. The `COPY --from=ghcr.io/astral-sh/uv:<ver>` pin is not a FROM line: bump it by hand,
-  # together with ci.yml's setup-uv `version:`.
+  # tested on, so bump ci.yml's python-version / node-version and mise.toml with it. The
+  # `COPY --from=ghcr.io/astral-sh/uv:<ver>` pin is not a FROM line: bump it by hand, together with
+  # ci.yml's setup-uv `version:`.
   - package-ecosystem: docker
     directories: ["/deploy", "/deploy/docker"]
     schedule:

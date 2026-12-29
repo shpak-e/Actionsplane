@@ -1,6 +1,6 @@
 # Pinned tool versions so CI and laptop match. `mise install` to provision.
 [tools]
-python = "3.12"
+python = "3.15"  # match the images and CI; uv keeps an existing .venv, so recreate it to switch
 uv = "0.11.7"  # lock format revision 3 needs a modern uv; matches CI + images
 ruff = "0.15"  # match the dev extra's locked ruff
 
