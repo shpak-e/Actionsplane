@@ -10,13 +10,16 @@ const API = "/api/v1";
  * - never reaches a real server: only the built app itself is loaded over the network;
  * - fails if the app makes a request nobody mocked, or throws an uncaught error.
  */
-export const test = base.extend<{ mockedBackend: void }>({
-  mockedBackend: [
-    async ({ page, baseURL }, use) => {
+export const test = base.extend<{ problems: string[] }>({
+  /** What went wrong behind the scenes so far. Anything left in here at the end fails the test. */
+  problems: [
+    async ({ context, baseURL }, use) => {
       const problems: string[] = [];
-      page.on("pageerror", (error) => problems.push(`uncaught error: ${error.message}`));
+      // On the context, not the page, so that links opening a new tab are covered too.
+      context.on("weberror", (e) => problems.push(`uncaught error: ${e.error().message}`));
 
-      await page.addInitScript(() => {
+      await context.addInitScript((origin) => {
+        if (location.origin !== origin) return; // the blank page every tab starts on
         localStorage.setItem("actionsplane.operate_token", "e2e-token");
         // Live updates: a stream that connects and stays open. A mocked response would end at once
         // and send the app into its reconnect loop.
@@ -40,9 +43,9 @@ export const test = base.extend<{ mockedBackend: void }>({
           }
         }
         Object.assign(window, { EventSource: OpenEventSource });
-      });
+      }, baseURL);
 
-      await page.route("**/*", async (route) => {
+      await context.route("**/*", async (route) => {
         const request = route.request();
         const url = new URL(request.url());
         if (url.origin === baseURL && !url.pathname.startsWith("/api/")) return route.continue();
@@ -57,7 +60,7 @@ export const test = base.extend<{ mockedBackend: void }>({
         return route.abort();
       });
 
-      await use();
+      await use(problems);
 
       expect(problems, "the app made unmocked requests or threw").toEqual([]);
     },

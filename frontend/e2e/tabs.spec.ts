@@ -1,6 +1,6 @@
 import { expect, test } from "./fixtures";
 
-/** Every tab, its heading, and something only its mocked data can put on the screen. */
+/** Every tab, its heading, and text from its mocked data (Docs has none, so its own text). */
 const TABS = [
   { tab: "Runs", heading: "Workflow runs", shows: "#128" },
   { tab: "Pipelines", heading: "Pipelines", shows: "ci → deploy" },

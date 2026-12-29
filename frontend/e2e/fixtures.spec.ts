@@ -1,20 +1,36 @@
-import { test } from "./fixtures";
+import { expect, test } from "./fixtures";
 
-// `test.fail` passes only when the test fails, so these prove that the checks in fixtures.ts still
-// catch what they're meant to. Without them, a broken check would look the same as a clean app.
+// The checks in fixtures.ts are only worth something if they notice problems. These tests cause one
+// on purpose, look at what was reported, then clear it so that the test itself can pass.
 
-test.fail("a request with no mock fails the test", async ({ page }) => {
+test("a request with no mock is reported", async ({ page, problems, baseURL }) => {
   await page.goto("/");
   await page.evaluate(() => fetch("/api/v1/nobody-mocked-this").catch(() => {}));
+  expect(problems.splice(0)).toEqual([
+    `request with no mock: GET ${baseURL}/api/v1/nobody-mocked-this`,
+  ]);
 });
 
-test.fail("an uncaught error in the app fails the test", async ({ page }) => {
+test("an uncaught error in the app is reported", async ({ page, problems }) => {
   await page.goto("/");
-  const thrown = page.waitForEvent("pageerror");
   await page.evaluate(() => {
     setTimeout(() => {
       throw new Error("deliberate");
     });
   });
-  await thrown;
+  await expect.poll(() => problems).toEqual(["uncaught error: deliberate"]);
+  problems.splice(0);
+});
+
+test("a new tab can't reach another site", async ({ page, problems }) => {
+  await page.goto("/");
+  // Nothing listens on this port, so nothing is contacted even if the check breaks.
+  await page.evaluate(() => void window.open("http://localhost:9/", "_blank"));
+  await expect.poll(() => problems).toEqual(["request with no mock: GET http://localhost:9/"]);
+  problems.splice(0);
+});
+
+// `test.fail` passes only when the test fails, which here can only come from the check at the end.
+test.fail("a reported problem fails the test", ({ problems }) => {
+  problems.push("deliberate");
 });
