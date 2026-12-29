@@ -1,6 +1,7 @@
-import type { Campaign, Finding } from "../src/types";
+import type { Page } from "@playwright/test";
+import type { Campaign, DriftDetail, Finding, Mode } from "../src/types";
 import { expect, test } from "./fixtures";
-import { finding, radar } from "./mocks";
+import { finding, mode, radar } from "./mocks";
 
 /*
  * Can a person reach everything with a mouse?
@@ -40,6 +41,25 @@ const preview: Campaign = {
   ],
   verification: null,
 };
+
+/**
+ * Boxes whose content overflows them and can't be scrolled to. Text shortened with an ellipsis is
+ * left out, because it's meant to be cut.
+ */
+function cutOff(page: Page): Promise<string[]> {
+  return page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>("body *")]
+      .filter((el) => {
+        const { overflowX, overflowY, textOverflow } = getComputedStyle(el);
+        if (textOverflow === "ellipsis") return false;
+        return (
+          (overflowX === "hidden" && el.scrollWidth > el.clientWidth + 1) ||
+          (overflowY === "hidden" && el.scrollHeight > el.clientHeight + 1)
+        );
+      })
+      .map((el) => el.className),
+  );
+}
 
 test.beforeEach(({ mocks }) => {
   mocks["GET /findings"] = { items: manyFindings, total: manyFindings.length };
@@ -137,22 +157,60 @@ for (const width of [390, 768, 1280]) {
       await tab.click();
       const name = await tab.innerText();
       await expect(page.locator(".skeleton")).toHaveCount(0);
-      // Content that overflows a box with `overflow: hidden` can't be scrolled to. Text shortened
-      // with an ellipsis is meant to be cut.
-      const cutOff = await page.evaluate(() =>
-        [...document.querySelectorAll<HTMLElement>("body *")]
-          .filter((el) => {
-            const { overflowX, overflowY, textOverflow } = getComputedStyle(el);
-            if (textOverflow === "ellipsis") return false;
-            return (
-              (overflowX === "hidden" && el.scrollWidth > el.clientWidth + 1) ||
-              (overflowY === "hidden" && el.scrollHeight > el.clientHeight + 1)
-            );
-          })
-          .map((el) => el.className),
-      );
-      expect.soft(cutOff, name).toEqual([]);
+      expect.soft(await cutOff(page), name).toEqual([]);
     }
+  });
+
+  test(`nothing is cut off in detail views and offline mode, ${width}px wide`, async ({ page, mocks }) => {
+    mocks["GET /mode"] = {
+      ...mode,
+      offline: true,
+      mode: "offline",
+      bulk_edits_enabled: false,
+      synced_at: "2026-01-05T00:00:00Z",
+    } satisfies Mode;
+    mocks["GET /drift/31/detail"] = {
+      binding_id: 31,
+      repo: "demo-org/web-app",
+      path: ".github/workflows/release.yml",
+      template: "release",
+      severity: "structural",
+      changes: ["job 'publish' was removed"],
+      canonical_yaml: "jobs:\n  publish:\n    runs-on: ubuntu-24.04\n",
+      candidate_yaml: "jobs:\n  build:\n    runs-on: ubuntu-24.04\n",
+    } satisfies DriftDetail;
+    mocks["GET /campaigns/7"] = {
+      ...preview,
+      id: 7,
+      targets: [
+        {
+          ...preview.targets[0],
+          status: "conflict",
+          error: "Client error '409 Conflict' for url 'https://api.github.com/repos/demo-org/payments-api'",
+        },
+      ],
+    } satisfies Campaign;
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto("/");
+
+    await expect(page.getByRole("button", { name: "Sync" })).toBeInViewport({ ratio: 1 });
+    await page.locator(".settings").getByRole("button").click();
+    await expect(page.getByRole("dialog", { name: "Operate API token" })).toBeInViewport({ ratio: 1 });
+    await page.mouse.click(5, 795); // outside, to close it
+
+    await page.getByTitle(/^Drift —/).click();
+    await page.getByRole("cell", { name: ".github/workflows/release.yml" }).click();
+    const diff = page.locator(".diff-page");
+    await expect(diff).toBeVisible();
+    expect((await diff.boundingBox())?.width).toBeGreaterThan(200);
+    expect.soft(await cutOff(page), "drift detail").toEqual([]);
+
+    await page.getByTitle(/^Campaigns —/).click();
+    await page.getByRole("cell", { name: "Pin all actions" }).click();
+    const target = page.locator(".campaign-target");
+    await expect(target.getByText("demo-org/payments-api", { exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(target.locator(".badge")).toBeInViewport({ ratio: 1 });
+    expect.soft(await cutOff(page), "campaign detail").toEqual([]);
   });
 }
 

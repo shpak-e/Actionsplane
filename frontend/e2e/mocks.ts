@@ -251,7 +251,7 @@ const notificationChannels: NotificationChannel[] = [
   },
 ];
 
-const mode: Mode = {
+export const mode: Mode = {
   offline: false,
   live: true,
   mode: "app",

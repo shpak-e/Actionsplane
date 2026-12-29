@@ -729,6 +729,7 @@ td.actions .btn, td.actions .icon-btn { margin-left: 4px; }
   .brand .tagline { display: none; }
   .scorecard { grid-template-columns: minmax(0, 1fr); justify-items: center; }
   .scorecard-stats { width: 100%; }
+  .drift-grid { grid-template-columns: minmax(0, 1fr); }
 }
 /* Laptop heights: a tighter rail, so that little or none of it has to scroll. */
 @media (max-height: 980px) {
@@ -742,6 +743,11 @@ td.actions .btn, td.actions .icon-btn { margin-left: 4px; }
   .sidebar { display: none; }              /* scope tree folds away; tabs still work fleet-wide */
   .scope-chip { display: none; }
   .scorecard-stats { grid-template-columns: 1fr; }
+  .topbar { height: auto; min-height: var(--topbar-h); flex-basis: auto; flex-wrap: wrap; padding: 8px 16px; }
+  .brand { flex-shrink: 0; }
+  .settings { margin-left: auto; } /* its popup opens leftwards */
+  .campaign-target .ct-head, .campaign-target .ct-right { flex-wrap: wrap; }
+  .campaign-target .ct-right { flex-shrink: 1; min-width: 0; }
   .content { padding-left: 16px; padding-right: 16px; }
   .content-head { flex-direction: column; align-items: flex-start; gap: 10px; }
 }
