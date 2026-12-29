@@ -1,3 +1,4 @@
+import { clockTime } from "./format";
 import type { Campaign, CampaignTarget } from "../types";
 
 /** What a campaign's repos add up to, for deciding what to show and which actions to offer. */
@@ -41,12 +42,26 @@ export function isRunning(status: string): boolean {
   return status === "pending" || status === "applying";
 }
 
-/** When work continues if GitHub's rate limit is holding up everything that is left, else null. */
-export function rateLimitedUntil({ targets }: Campaign): Date | null {
+/** From about here on the server's write limit sets the pace (executor/pacing.py). */
+const PACED_FROM = 12;
+
+/** Why an unfinished campaign isn't moving, or is moving slowly. Null when it's simply working. */
+export function waitReason({ status, targets, worker_seen }: Campaign): string | null {
   const left = targets.filter((t) => ["pending", "previewing", "queued", "opening"].includes(t.status));
-  const times = left.map((t) => (t.retry_at ? new Date(t.retry_at).getTime() : 0));
-  const next = Math.min(...times);
-  return left.length > 0 && next > Date.now() ? new Date(next) : null;
+  if (left.length === 0) return null;
+  if (!worker_seen) {
+    return "The background worker isn't running, so nothing will happen until it's started.";
+  }
+  const next = Math.min(...left.map((t) => (t.retry_at ? new Date(t.retry_at).getTime() : 0)));
+  if (next > Date.now()) {
+    return `GitHub's rate limit is used up. Continues at ${clockTime(new Date(next))}.`;
+  }
+  const queued = left.filter((t) => t.status === "queued").length;
+  const opening = left.some((t) => t.status === "opening");
+  if (status !== "stopped" && queued > 0 && (!opening || queued >= PACED_FROM)) {
+    return "Waiting its turn: GitHub's limits allow about 140 PRs an hour.";
+  }
+  return null;
 }
 
 export function plural(n: number, noun: string): string {

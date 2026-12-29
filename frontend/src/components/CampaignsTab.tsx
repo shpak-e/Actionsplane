@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useCampaign, useCampaignAction, useTargetDiff } from "../hooks/useCampaign";
+import { lastRefusal, useCampaign, useCampaignAction, useTargetDiff } from "../hooks/useCampaign";
 import { useRepos } from "../hooks/useRepos";
 import { useWriteGate } from "../hooks/useWriteGate";
 import { relativeTime } from "../lib/format";
@@ -173,7 +173,7 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
   // Previewing again writes nothing, so only a failed PR needs the bulk-edits opt-in.
   const retryGate = t?.prFailed ? gate : operate;
   const asking = apply.isPending || retry.isPending || stop.isPending;
-  const failedAsk = [apply, retry, stop].find((action) => action.isError);
+  const refusal = lastRefusal(apply, retry, stop);
 
   return (
     <section className="drift-page">
@@ -266,9 +266,9 @@ function CampaignDetail({ id, onClose }: { id: number; onClose: () => void }) {
             stale={isError}
             hint="You can close this page, it keeps going."
           />
-          {failedAsk && (
+          {refusal && (
             <div className="toast err" role="alert">
-              <IconX /> {failedAsk.error?.message}
+              <IconX /> {refusal}
             </div>
           )}
 

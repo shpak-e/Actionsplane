@@ -428,6 +428,8 @@ export interface Campaign {
   status: string;
   created_at: string | null;
   targets: CampaignTarget[];
+  /** False when it is waiting for a background worker and none is running. */
+  worker_seen: boolean;
   verification: CampaignVerification | null;
 }
 

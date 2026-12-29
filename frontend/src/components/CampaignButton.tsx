@@ -5,7 +5,7 @@ import { promptForToken } from "../lib/auth";
 import { plural, tally } from "../lib/campaign";
 import { operationLabel, targetStatusLabel } from "../lib/labels";
 import { placePopover } from "../lib/popover";
-import { useCampaign, useCampaignAction } from "../hooks/useCampaign";
+import { lastRefusal, useCampaign, useCampaignAction } from "../hooks/useCampaign";
 import { useRepos } from "../hooks/useRepos";
 import { useWriteGate } from "../hooks/useWriteGate";
 import { CampaignProgress } from "./CampaignProgress";
@@ -67,7 +67,7 @@ export function CampaignButton({
   const campaign = created && (latest.data ?? created);
   const t = campaign && tally(campaign);
   const failed = t ? t.previewFailed + t.prFailed : 0;
-  const failedAsk = [apply, retry].find((action) => action.isError);
+  const refusal = lastRefusal(apply, retry);
 
   function open() {
     const r = btnRef.current?.getBoundingClientRect();
@@ -139,7 +139,8 @@ export function CampaignButton({
                   ) : (
                     t.opened + t.prFailed === 0 && (
                       <p className="settings-hint">
-                        {t.ready} of {plural(campaign.targets.length, "repo")} have changes to apply.
+                        {t.ready} of {plural(campaign.targets.length, "repo")} have changes to apply
+                        {t.previewFailed > 0 && `, ${t.previewFailed} couldn't be previewed`}.
                       </p>
                     )
                   )}
@@ -195,9 +196,9 @@ export function CampaignButton({
                       Retry {failed} failed
                     </button>
                   )}
-                  {failedAsk && (
+                  {refusal && (
                     <div className="toast err">
-                      <IconX /> {failedAsk.error?.message}
+                      <IconX /> {refusal}
                     </div>
                   )}
                 </>

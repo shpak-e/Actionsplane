@@ -31,6 +31,7 @@ from actionsplane.config import get_settings
 from actionsplane.db.base import get_sessionmaker
 from actionsplane.db.models import WorkflowRun
 from actionsplane.db.repository import (
+    beat_worker_heartbeat,
     claim_lease,
     clear_notified,
     create_binding,
@@ -644,8 +645,10 @@ async def campaign_lane(ctx: dict, lane: int) -> int:
 
 
 async def campaign_pump(ctx: dict) -> bool:
-    """Every minute: start the lanes if a campaign has work that is due."""
+    """Every minute: report that a worker is alive, and start the lanes if a campaign has work
+    that is due."""
     async with get_sessionmaker()() as session:
+        await beat_worker_heartbeat(session)
         await campaign_queue.requeue_abandoned(session)
         due = await campaign_queue.has_due_work(session)
     if due:
@@ -654,8 +657,13 @@ async def campaign_pump(ctx: dict) -> bool:
 
 
 async def _on_startup(ctx: dict) -> None:
-    """Configure tracing once when the arq worker boots (so worker spans export too)."""
+    """Configure tracing (so worker spans export too), and report that a worker is up."""
     setup_tracing("actionsplane-worker")
+    try:
+        async with get_sessionmaker()() as session:
+            await beat_worker_heartbeat(session)
+    except Exception:  # the pump reports it within a minute anyway
+        log.warning("couldn't report that the worker is up", exc_info=True)
 
 
 class WorkerSettings:
@@ -665,8 +673,8 @@ class WorkerSettings:
     functions: ClassVar[list] = [
         process_event,
         audit_repo_task,
-        # keep_result=0: arq refuses a job id whose result is still stored, which would stop a lane
-        # from being started again for an hour.
+        # keep_result=0: arq refuses a job id whose result is still stored, so a lane couldn't be
+        # started again for an hour. wake_campaign_lanes covers the results arq stores regardless.
         func(
             campaign_lane,
             keep_result=0,

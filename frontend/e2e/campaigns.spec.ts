@@ -96,7 +96,34 @@ test.describe("campaign page", () => {
       target({ id: i + 1, repo_id: i + 1, status: "queued", has_diff: true }),
     ));
     await openCampaign(page);
-    await expect(page.getByText(/GitHub limits how fast PRs can be opened/)).toBeVisible();
+    await expect(page.getByText(/about 140 PRs an hour/)).toBeVisible();
+  });
+
+  test("says so when no worker is running", async ({ page, mocks }) => {
+    const server = campaignServer(mocks, "pending", [target()]);
+    server.campaign.worker_seen = false;
+    await openCampaign(page);
+    await expect(page.getByText(/The background worker isn't running/)).toBeVisible();
+    await expect(page.getByText(/keeps going/)).toHaveCount(0);
+  });
+
+  test("shows only the latest refusal", async ({ page, mocks }) => {
+    const server = campaignServer(mocks, "applied", [
+      target({ id: 1, ...ready }),
+      target({ id: 2, repo_id: 2, status: "conflict", has_diff: true, error: "Oops" }),
+    ]);
+    mocks["POST /campaigns/7/apply"] = new Failure(503, "first refusal");
+    mocks["POST /campaigns/7/retry"] = new Failure(403, "second refusal");
+    await openCampaign(page);
+    await page.getByRole("button", { name: "Open 1 PR" }).click();
+    await expect(page.getByText("first refusal")).toBeVisible();
+    await page.getByRole("button", { name: "Retry 1 failed" }).click();
+    await expect(page.getByText("second refusal")).toBeVisible();
+    await expect(page.getByText("first refusal")).toHaveCount(0);
+    server.on("retry", "applying", [target({ id: 2, repo_id: 2, status: "opening", has_diff: true })]);
+    await page.getByRole("button", { name: "Retry 1 failed" }).click();
+    await expect(page.getByRole("progressbar")).toBeVisible();
+    await expect(page.getByText("second refusal")).toHaveCount(0);
   });
 
   test("Stop keeps the opened PRs and offers the rest again", async ({ page, mocks }) => {
@@ -195,6 +222,19 @@ test.describe("fixing one finding", () => {
     await expect(dialog.getByText("GitHub answered 502: Bad gateway")).toBeVisible();
     await dialog.getByRole("button", { name: "Try again" }).click();
     await expect(dialog.getByRole("link", { name: "PR #11 opened" })).toBeVisible();
+  });
+
+  test("a diff that didn't load can be loaded again", async ({ page, mocks }) => {
+    const server = campaignServer(mocks, "pending", []);
+    server.on("create", "dry-run-ok", [target(ready)]);
+    const healthy = mocks["GET /campaigns/7/targets/1"];
+    mocks["GET /campaigns/7/targets/1"] = new Failure(404, "campaign target not found");
+    const dialog = await openFix(page);
+    await dialog.getByRole("button", { name: "Preview fix" }).click();
+    await expect(dialog.getByText("campaign target not found")).toBeVisible();
+    mocks["GET /campaigns/7/targets/1"] = healthy;
+    await dialog.getByRole("button", { name: "Load the diff again" }).click();
+    await expect(dialog.getByRole("button", { name: "Open fix PR" })).toBeVisible();
   });
 
   test("nothing to change is not an error", async ({ page, mocks }) => {

@@ -1,9 +1,5 @@
-import { plural, rateLimitedUntil, tally } from "../lib/campaign";
-import { clockTime } from "../lib/format";
+import { plural, tally, waitReason } from "../lib/campaign";
 import type { Campaign } from "../types";
-
-/** From here on the server's write limit is what sets the pace (executor/pacing.py). */
-const PACED_FROM = 12;
 
 /** How far the worker has got, and why it's waiting if it is. Renders nothing once it's done. */
 export function CampaignProgress({
@@ -30,12 +26,7 @@ export function CampaignProgress({
       ? `Previewed ${done} of ${plural(total, "repo")}`
       : `Opening PRs: ${done} of ${total} done`;
 
-  const until = rateLimitedUntil(campaign);
-  const reason = until
-    ? `GitHub's rate limit is used up. Continues at ${clockTime(until)}.`
-    : t.opening >= PACED_FROM && !stopping
-      ? "GitHub limits how fast PRs can be opened: about 140 an hour."
-      : null;
+  const reason = waitReason(campaign);
 
   return (
     <div className="campaign-progress">
@@ -57,7 +48,7 @@ export function CampaignProgress({
           Can't get the latest progress. Still trying…
         </p>
       ) : (
-        <p className="settings-hint">{hint}</p>
+        campaign.worker_seen && <p className="settings-hint">{hint}</p>
       )}
     </div>
   );

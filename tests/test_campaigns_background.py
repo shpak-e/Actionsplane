@@ -23,10 +23,11 @@ from actionsplane.api import app as api_app
 from actionsplane.api import auth
 from actionsplane.config import Settings
 from actionsplane.db.base import Base, get_session
-from actionsplane.db.models import CampaignTarget, Installation, Repo
+from actionsplane.db.models import CampaignTarget, Installation, Lease, Repo
 from actionsplane.db.repository import set_repo_watched
 from actionsplane.executor import campaigns, pacing
 from actionsplane.github.client import GitHubClient
+from actionsplane.models.enums import TargetStatus
 from actionsplane.sync import queue, worker
 
 CI = ".github/workflows/ci.yml"
@@ -139,6 +140,7 @@ class FakeGitHub:
                 "head": body["head"],
                 "state": "open",
                 "merged_at": None,
+                "created_at": datetime.now(UTC).isoformat(),
                 "body": body["body"],
             }
             repo["pulls"].append(pull)
@@ -150,6 +152,7 @@ class FakeRedis:
     def __init__(self) -> None:
         self.jobs: list[tuple] = []
         self.counters: dict[str, int] = {}
+        self.deleted: list[str] = []
 
     async def enqueue_job(self, name, *args, _job_id=None, **kw):
         if (name, args) not in self.jobs:
@@ -164,6 +167,9 @@ class FakeRedis:
 
     async def expire(self, key: str, seconds: int) -> None:
         pass
+
+    async def delete(self, *keys: str) -> None:
+        self.deleted.extend(keys)
 
 
 class Lab:
@@ -479,7 +485,8 @@ async def test_each_opened_pr_is_in_the_audit_log(lab):
 async def test_an_old_pr_from_a_reset_database_is_not_mistaken_for_this_campaigns(lab):
     campaign = await lab.ready("api")
     old = {"number": 9, "html_url": "old", "head": f"actionsplane/pin-shas-{campaign['id']}"}
-    lab.github.pulls("api").append({**old, "state": "closed", "merged_at": "2026-01-01T00:00:00Z"})
+    dates = {"created_at": "2026-01-01T00:00:00Z", "merged_at": "2026-01-01T00:00:00Z"}
+    lab.github.pulls("api").append({**old, "state": "closed", **dates})
     await lab.post(campaign["id"], "apply")
     await lab.work()
 
@@ -763,3 +770,243 @@ async def test_a_stopped_preview_can_be_retried(lab):
 @pytest.mark.parametrize("action", ["apply", "retry", "stop"])
 async def test_an_unknown_campaign_is_a_404(lab, action):
     await lab.post(999, action, expect=404)
+
+
+# --- telling the person what is going on ----------------------------------------------------------
+
+
+async def test_a_waiting_campaign_says_whether_a_worker_is_there(lab):
+    campaign = await lab.create(await lab.add_repos("api"))
+    assert campaign["worker_seen"] is False  # nothing has ever run here
+
+    await worker.campaign_pump({"redis": lab.redis})
+    assert (await lab.get(campaign["id"]))["worker_seen"] is True
+
+    async with lab.maker() as s:
+        await s.execute(update(Lease).values(expires_at=datetime(2020, 1, 1, tzinfo=UTC)))
+        await s.commit()
+    assert (await lab.get(campaign["id"]))["worker_seen"] is False
+
+
+async def test_a_redis_that_does_not_answer_delays_the_request_only_briefly(lab, monkeypatch):
+    async def _hangs():
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(queue, "get_pool", _hangs)
+    monkeypatch.setattr(queue, "WAKE_TIMEOUT", 0.05)
+    ids = await lab.add_repos("api")
+    campaign = await asyncio.wait_for(lab.create(ids), timeout=5)
+    assert campaign["status"] == "pending"
+
+
+async def test_an_alert_that_fails_does_not_turn_an_opened_pr_into_a_failure(lab, monkeypatch):
+    async def _broken(*args, **kw):
+        raise ConnectionError("connection is closed")
+
+    monkeypatch.setattr(campaigns, "dispatch_once", _broken)
+    campaign = await lab.ready("api")
+    await lab.post(campaign["id"], "apply")
+    await lab.work()
+
+    done = await lab.get(campaign["id"])
+    assert done["status"] == "applied" and _statuses(done) == ["pr-opened"]
+
+
+async def test_the_alert_does_not_say_applied_when_nothing_was(lab, monkeypatch):
+    sent = []
+
+    async def _dispatch(session, key, event, *, title, body, link=None):
+        sent.append(title)
+
+    monkeypatch.setattr(campaigns, "dispatch_once", _dispatch)
+    campaign = await lab.ready("api")
+    lab.github.fail("POST", "/acme/api/pulls", httpx.Response(500, json={}))
+    await lab.post(campaign["id"], "apply")
+    await lab.work()
+    assert sent == ["Fix campaign failed"]
+
+
+async def test_a_repo_that_keeps_killing_the_worker_is_given_up_on(lab):
+    campaign = await lab.create(await lab.add_repos("api"))
+    async with lab.maker() as s:
+        for _ in range(3):
+            assert await campaigns.campaign_queue.claim(s, TargetStatus.PENDING) is not None
+            await s.execute(
+                update(CampaignTarget).values(retry_at=datetime(2020, 1, 1, tzinfo=UTC))
+            )
+            await s.commit()
+            await campaigns.campaign_queue.requeue_abandoned(s)
+
+    [target] = (await lab.get(campaign["id"]))["targets"]
+    assert target["status"] == "failed" and "worker stopped 3 times" in target["error"]
+    await lab.post(campaign["id"], "retry")
+    await lab.work()
+    assert _statuses(await lab.get(campaign["id"])) == ["dry-run-ok"]
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "answer", "says"),
+    [
+        (
+            "POST",
+            "/acme/api/pulls",
+            httpx.Response(
+                422,
+                json={
+                    "message": "Validation Failed",
+                    "errors": [{"message": "No commits between main and x"}],
+                },
+            ),
+            "GitHub answered 422: Validation Failed (No commits between main and x)",
+        ),
+        ("POST", "/acme/api/pulls", httpx.Response(201, json={}), "see the worker's log"),
+    ],
+    ids=["github-details", "unexpected"],
+)
+async def test_a_failed_pr_has_a_reason_a_person_can_use(lab, method, suffix, answer, says):
+    campaign = await lab.ready("api")
+    lab.github.fail(method, suffix, answer)
+    await lab.post(campaign["id"], "apply")
+    await lab.work()
+    assert says in (await lab.get(campaign["id"]))["targets"][0]["error"]
+
+
+async def test_a_missing_tag_is_named(lab):
+    ids = await lab.add_repos("api")
+    gone = httpx.Response(422, json={"message": "No commit found for SHA: v4"})
+    lab.github.fail("GET", "/actions/checkout/commits/v4", gone)
+    campaign = await lab.create(ids)
+    await lab.work()
+    [target] = (await lab.get(campaign["id"]))["targets"]
+    assert target["error"] == "actions/checkout@v4 doesn't exist on GitHub"
+
+
+async def test_a_file_that_is_not_text_is_named(lab):
+    ids = await lab.add_repos("api")
+    latin = base64.b64encode("name: caf\xe9".encode("latin-1")).decode()
+    lab.github.fail("GET", CI, httpx.Response(200, json={"content": latin, "sha": "x"}))
+    campaign = await lab.create(ids)
+    await lab.work()
+    assert (await lab.get(campaign["id"]))["targets"][0]["error"] == f"{CI} isn't UTF-8 text"
+
+
+async def test_a_campaign_needs_a_repo(lab):
+    resp = await lab.api.post("/api/v1/campaigns", json={"name": "x", "repo_ids": []})
+    assert resp.status_code == 422
+
+
+# --- found in review ------------------------------------------------------------------------------
+
+
+async def test_a_pr_opened_before_branch_names_changed_is_found(lab):
+    campaign = await lab.ready("api")
+    lab.github.pulls("api").append(
+        {
+            "number": 1,
+            "html_url": "https://github.test/pr/1",
+            "head": f"actionsplane/pin-shas-{campaign['id']}",
+            "state": "open",
+            "merged_at": None,
+            "created_at": (datetime.now(UTC) + timedelta(seconds=5)).isoformat(),
+        }
+    )
+    await lab.post(campaign["id"], "apply")
+    await lab.work()
+    [target] = (await lab.get(campaign["id"]))["targets"]
+    assert target["status"] == "pr-opened" and target["pr_number"] == 1
+    assert len(lab.github.pulls("api")) == 1
+
+
+async def test_a_workflow_added_since_the_first_attempt_does_not_block_the_retry(lab):
+    campaign = await lab.ready("api")
+    lab.github.fail("POST", "/acme/api/pulls", httpx.Response(502, json={}))
+    await lab.post(campaign["id"], "apply")
+    await lab.work()
+    new = ".github/workflows/new.yml"
+    lab.github.repos["api"]["branches"]["main"][new] = WF
+    await lab.post(campaign["id"], "retry")
+    await lab.work()
+
+    assert _statuses(await lab.get(campaign["id"])) == ["pr-opened"]
+    [pull] = lab.github.pulls("api")
+    assert CI in pull["body"] and new not in pull["body"]  # it only claims what it changes
+
+
+async def test_shutting_down_during_the_alert_does_not_reopen_a_finished_repo(lab, monkeypatch):
+    async def _shut_down(*args, **kw):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(campaigns, "dispatch_once", _shut_down)
+    campaign = await lab.ready("api")
+    await lab.post(campaign["id"], "apply")
+    with pytest.raises(asyncio.CancelledError):
+        await lab.work()
+    assert _statuses(await lab.get(campaign["id"])) == ["pr-opened"]
+
+
+async def test_a_worker_that_lost_its_claim_cannot_undo_what_the_next_one_did(lab):
+    campaign = await lab.ready("api")
+    await lab.post(campaign["id"], "apply")
+    async with lab.maker() as s:
+        late = await campaigns.campaign_queue.claim(s, TargetStatus.QUEUED)
+    await lab.time_passes()  # another worker opens the PR
+    assert _statuses(await lab.get(campaign["id"])) == ["pr-opened"]
+
+    async with lab.maker() as s:
+        await campaigns.campaign_queue.release(s, late)
+    await campaigns._record(late, status="conflict", error="too late")
+    [target] = (await lab.get(campaign["id"]))["targets"]
+    assert target["status"] == "pr-opened" and target["error"] is None
+
+
+async def test_stopping_during_the_last_repo_still_alerts_when_it_is_done(lab, monkeypatch):
+    sent = []
+
+    async def _dispatch(session, key, event, *, title, body, link=None):
+        sent.append(title)
+
+    monkeypatch.setattr(campaigns, "dispatch_once", _dispatch)
+    campaign = await lab.ready("api")
+    await lab.post(campaign["id"], "apply")
+
+    async def stop(method, path):
+        lab.github.on_request = None
+        await lab.post(campaign["id"], "stop")
+
+    lab.github.on_request = stop
+    await lab.work()
+    assert (await lab.get(campaign["id"]))["status"] == "applied"
+    assert sent == ["Fix campaign applied"]
+
+
+async def test_applying_a_fleet_that_was_fixed_meanwhile_ends_as_applied(lab, monkeypatch):
+    sent = []
+
+    async def _dispatch(session, key, event, *, title, body, link=None):
+        sent.append(title)
+
+    monkeypatch.setattr(campaigns, "dispatch_once", _dispatch)
+    campaign = await lab.ready("api")
+    lab.github.repos["api"]["branches"]["main"][CI] = WF.replace("@v4", "@" + SHA)
+    await lab.post(campaign["id"], "apply")
+    await lab.work()
+    assert (await lab.get(campaign["id"]))["status"] == "applied"
+    assert sent == ["Fix campaign had nothing left to change"]
+
+
+async def test_a_short_rate_limit_does_not_cut_a_longer_one_short(lab):
+    campaign = await lab.ready("api")
+    await lab.post(campaign["id"], "apply")
+    long = datetime.now(UTC) + timedelta(minutes=30)
+    async with lab.maker() as s:
+        hold = campaigns.campaign_queue.hold_installation
+        await hold(s, 1, until=long)
+        await hold(s, 1, until=datetime.now(UTC) + timedelta(minutes=1))
+    [target] = (await lab.get(campaign["id"]))["targets"]
+    assert datetime.fromisoformat(target["retry_at"]).replace(tzinfo=UTC) == long
+
+
+async def test_waking_the_lanes_clears_results_that_would_block_them(lab):
+    """arq stores a rejected job's result for an hour and then ignores that job id."""
+    await lab.create(await lab.add_repos("api"))
+    assert "arq:result:campaign-lane:0" in lab.redis.deleted

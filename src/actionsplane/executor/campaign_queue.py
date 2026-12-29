@@ -11,6 +11,7 @@ Several target rows are always locked in id order.
 
 from __future__ import annotations
 
+import logging
 import random
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from actionsplane.db.models import Campaign, CampaignTarget, Repo
 from actionsplane.models.enums import CampaignStatus, TargetStatus
+
+log = logging.getLogger(__name__)
 
 # What a claim turns a waiting target into. Its inverse puts an unfinished one back.
 RUNNING = {
@@ -31,6 +34,9 @@ WAITING = {running: waiting for waiting, running in RUNNING.items()}
 # How long a claim lasts. Must exceed the time a worker may spend on one repo
 # (``campaigns.TARGET_TIMEOUT``), or two workers could open the same PR.
 CLAIM_TTL = timedelta(minutes=12)
+
+# A repo whose worker died this many times in a row is probably what kills it.
+MAX_INTERRUPTIONS = 3
 
 
 def _due():
@@ -88,33 +94,87 @@ async def has_due_work(session: AsyncSession) -> bool:
     return (await session.scalar(stmt.limit(1))) is not None
 
 
+async def _still_claimed(session: AsyncSession, target: CampaignTarget) -> bool:
+    """False if this claim ran out and the target has moved on without us. The claim's expiry is
+    what tells it apart from a later claim on the same target."""
+    stmt = (
+        select(CampaignTarget.id)
+        .where(
+            CampaignTarget.id == target.id,
+            CampaignTarget.status == target.status,
+            CampaignTarget.retry_at == target.retry_at,
+        )
+        .with_for_update()
+    )
+    return (await session.scalar(stmt)) is not None
+
+
 async def finish(
     session: AsyncSession, campaign: Campaign, target: CampaignTarget, **outcome
 ) -> None:
-    """Record how a claimed target ended. The caller holds the campaign lock and commits."""
-    await _set(session, [target.id], **{"error": None, "retry_at": None, **outcome})
+    """Record how a claimed target ended. The caller holds the campaign lock and commits.
+
+    A PR is recorded no matter what, because it exists. Anything else only counts while the claim
+    does.
+    """
+    if "pr_url" not in outcome and not await _still_claimed(session, target):
+        log.warning("campaign %s, repo %s: result came too late", campaign.id, target.repo_id)
+        return
+    cleared = {"error": None, "retry_at": None, "interruptions": 0}
+    await _set(session, [target.id], **{**cleared, **outcome})
     await _refresh_status(session, campaign)
 
 
 async def release(
-    session: AsyncSession, target: CampaignTarget, *, retry_at: datetime | None = None
+    session: AsyncSession,
+    target: CampaignTarget,
+    *,
+    retry_at: datetime | None = None,
+    interruptions: int = 0,
 ) -> None:
     """Put an unfinished target back in line, or leave it stopped if someone pressed Stop."""
     campaign = await lock_campaign(session, target.campaign_id)
-    stopped = campaign.status == CampaignStatus.STOPPED.value
-    status = TargetStatus.STOPPED if stopped else WAITING[TargetStatus(target.status)]
-    await _set(session, [target.id], status=status.value, retry_at=None if stopped else retry_at)
-    await _refresh_status(session, campaign)
+    if await _still_claimed(session, target):
+        stopped = campaign.status == CampaignStatus.STOPPED.value
+        status = TargetStatus.STOPPED if stopped else WAITING[TargetStatus(target.status)]
+        await _set(
+            session,
+            [target.id],
+            status=status.value,
+            retry_at=None if stopped else retry_at,
+            interruptions=interruptions,
+        )
+        await _refresh_status(session, campaign)
     await session.commit()
 
 
 async def requeue_abandoned(session: AsyncSession) -> None:
     """Put back targets whose worker died: still marked as running after their claim ran out."""
-    stmt = select(CampaignTarget).where(
-        CampaignTarget.status.in_([r.value for r in WAITING]), _due()
+    stmt = (
+        select(CampaignTarget)
+        .where(CampaignTarget.status.in_([r.value for r in WAITING]), _due())
+        .execution_options(populate_existing=True)
     )
     for target in list(await session.scalars(stmt)):
-        await release(session, target)
+        times = target.interruptions + 1
+        log.warning(
+            "a worker died on campaign %s, repo %s (%d in a row)",
+            target.campaign_id,
+            target.repo_id,
+            times,
+        )
+        if times < MAX_INTERRUPTIONS:
+            await release(session, target, interruptions=times)
+            continue
+        preview = target.status == TargetStatus.PREVIEWING.value
+        await finish(
+            session,
+            await lock_campaign(session, target.campaign_id),
+            target,
+            status=(TargetStatus.FAILED if preview else TargetStatus.CONFLICT).value,
+            error=f"the background worker stopped {times} times while working on this repo",
+        )
+        await session.commit()
 
 
 async def hold_installation(
@@ -126,6 +186,7 @@ async def hold_installation(
         session,
         CampaignTarget.status.in_([w.value for w in RUNNING]),
         CampaignTarget.repo_id.in_(repos),
+        or_(CampaignTarget.retry_at.is_(None), CampaignTarget.retry_at < until),
     )
     await _set(session, ids, retry_at=until)
     await session.commit()
@@ -235,5 +296,7 @@ def _overall(targets: set[str], current: str) -> CampaignStatus:
     if targets and targets <= {TargetStatus.FAILED, TargetStatus.CONFLICT}:
         return CampaignStatus.FAILED
     if targets <= {TargetStatus.DRY_RUN_OK, TargetStatus.FAILED}:
-        return CampaignStatus.DRY_RUN_OK
+        # Applying, and every repo turned out to be fixed already.
+        applied = current == CampaignStatus.APPLYING
+        return CampaignStatus.APPLIED if applied else CampaignStatus.DRY_RUN_OK
     return CampaignStatus.APPLIED

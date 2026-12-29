@@ -31,6 +31,7 @@ export function campaignServer(mocks: Record<string, unknown>, status: string, t
       status,
       created_at: "2026-01-05T00:00:00Z",
       targets,
+      worker_seen: true,
       verification: null,
     } as Campaign,
     /** What the server answers to a request, and what the campaign looks like from then on. */

@@ -70,3 +70,36 @@ def test_create_shows_the_servers_reason_when_it_refuses(server):
     result = _create()
     assert result.exit_code == 1
     assert "GitHub App is not configured" in result.output
+
+
+def test_a_blip_while_waiting_does_not_end_the_command(server):
+    server[0].extend(
+        [
+            httpx.Response(201, json=_campaign("pending", "pending")),
+            httpx.Response(502, text="bad gateway"),
+            httpx.Response(200, json=_campaign("dry-run-ok", "dry-run-ok")),
+        ]
+    )
+    assert _create().exit_code == 0
+
+
+def test_a_server_that_stays_away_ends_the_wait_with_a_way_back(server):
+    server[0].extend(
+        [httpx.Response(201, json=_campaign("pending", "pending")), httpx.Response(502, text="x")]
+    )
+    result = _create()
+    assert result.exit_code == 1
+    assert "actionsplane campaign status 7" in result.output
+
+
+def test_says_so_when_no_worker_is_running(server):
+    waiting = {**_campaign("pending", "pending"), "worker_seen": False}
+    server[0].extend(
+        [
+            httpx.Response(201, json=waiting),
+            *[httpx.Response(200, json=waiting)] * 3,
+            httpx.Response(200, json=_campaign("dry-run-ok", "dry-run-ok")),
+        ]
+    )
+    result = _create()
+    assert result.output.count("background worker isn't running") == 1

@@ -189,6 +189,8 @@ class CampaignTarget(Base):
     # While waiting: not before this time (GitHub's rate limit). While running: when to assume the
     # worker died and hand the repo to another one.
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Times in a row a worker died while working on this repo.
+    interruptions: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class CampaignFinding(Base):

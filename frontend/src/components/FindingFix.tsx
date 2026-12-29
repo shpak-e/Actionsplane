@@ -2,11 +2,10 @@ import { type CSSProperties, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
 import { promptForToken } from "../lib/auth";
-import { rateLimitedUntil } from "../lib/campaign";
-import { clockTime } from "../lib/format";
+import { waitReason } from "../lib/campaign";
 import { operationLabel } from "../lib/labels";
 import { placePopover } from "../lib/popover";
-import { useCampaign, useCampaignAction, useTargetDiff } from "../hooks/useCampaign";
+import { lastRefusal, useCampaign, useCampaignAction, useTargetDiff } from "../hooks/useCampaign";
 import { useWriteGate } from "../hooks/useWriteGate";
 import {
   DiffBlock,
@@ -111,8 +110,8 @@ export function FindingFix({ finding }: { finding: Finding }) {
 
   const working = target != null && ["pending", "previewing"].includes(target.status);
   const opening = target != null && ["queued", "opening"].includes(target.status);
-  const waitUntil = latest.data ? rateLimitedUntil(latest.data) : null;
-  const failedAsk = [preview, apply, retry].find((action) => action.isError);
+  const reason = latest.data ? waitReason(latest.data) : null;
+  const refusal = lastRefusal(preview, apply, retry);
 
   // A FIXED-position popover, so the scrolling table can't clip it.
   function toggle() {
@@ -195,7 +194,21 @@ export function FindingFix({ finding }: { finding: Finding }) {
                           <DiffBlock text={diff.data} className="diff-pop" />
                         </>
                       )}
-                      {diff.isError && <ErrorBanner error={diff.error} />}
+                      {target?.has_diff && diff.isPending && (
+                        <p className="settings-hint">Loading the diff…</p>
+                      )}
+                      {diff.isError && (
+                        <>
+                          <ErrorBanner error={diff.error} />
+                          <button
+                            className="btn sm"
+                            disabled={diff.isFetching}
+                            onClick={() => void diff.refetch()}
+                          >
+                            Load the diff again
+                          </button>
+                        </>
+                      )}
                       {diff.data && target && ["dry-run-ok", "stopped"].includes(target.status) && (
                         <button
                           className="btn sm primary"
@@ -211,12 +224,7 @@ export function FindingFix({ finding }: { finding: Finding }) {
                           Opening PR…
                         </button>
                       )}
-                      {(working || opening) && waitUntil && (
-                        <p className="settings-hint">
-                          GitHub's rate limit is used up. Continues at {clockTime(waitUntil)}, even if
-                          you close this.
-                        </p>
-                      )}
+                      {reason && <p className="settings-hint">{reason}</p>}
                       {(working || opening) && latest.isError && (
                         <p className="settings-hint" role="status">
                           Can't get the latest progress. Still trying…
@@ -244,9 +252,9 @@ export function FindingFix({ finding }: { finding: Finding }) {
                           </button>
                         </>
                       )}
-                      {failedAsk && (
+                      {refusal && (
                         <div className="toast err">
-                          <IconX /> {failedAsk.error?.message}
+                          <IconX /> {refusal}
                         </div>
                       )}
                     </>

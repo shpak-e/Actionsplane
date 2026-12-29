@@ -139,6 +139,7 @@ from actionsplane.db.repository import (
     snapshot_campaign_findings,
     upsert_installation,
     upsert_template,
+    worker_seen,
     workflow_ids_with_open_finding,
 )
 from actionsplane.drift.binding_service import drift_detail
@@ -1079,6 +1080,11 @@ async def add_binding(
     return BindingOut.model_validate(binding, from_attributes=True)
 
 
+_UNFINISHED = {
+    s.value for waiting, running in campaign_queue.RUNNING.items() for s in (waiting, running)
+}
+
+
 def _target_out(target: CampaignTarget, *, diff: bool = True) -> CampaignTargetOut:
     waiting = target.status in (TargetStatus.PENDING.value, TargetStatus.QUEUED.value)
     return CampaignTargetOut(
@@ -1106,6 +1112,7 @@ async def _campaign_out(
         status=campaign.status,
         created_at=campaign.created_at,
         targets=[_target_out(t, diff=diffs) for t in targets],
+        worker_seen=not any(t.status in _UNFINISHED for t in targets) or await worker_seen(session),
         verification=verification,
     )
 
@@ -1296,8 +1303,8 @@ def _require_github_app() -> None:
         app_jwt()
     except (RuntimeError, OSError, ValueError, PyJWTError) as exc:
         log.warning("GitHub App is unusable", exc_info=True)
-        reason = str(exc) if isinstance(exc, RuntimeError) else "its private key can't be used"
-        raise HTTPException(503, f"GitHub App: {reason}") from exc
+        broken = "the GitHub App's private key can't be used"
+        raise HTTPException(503, str(exc) if isinstance(exc, RuntimeError) else broken) from exc
 
 
 async def _campaign_requested(

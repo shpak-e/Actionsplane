@@ -87,7 +87,13 @@ async def _resolve_pin_refs(
                 continue  # proven immutable — don't resolve a SHA, so it won't be rewritten
             key = (u.owner, u.repo, u.ref)
             if key not in resolved:  # same ref via different subpaths resolves once
-                resolved[key] = await gh.get_commit_sha(*key)
+                try:
+                    resolved[key] = await gh.get_commit_sha(*key)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in (404, 422):
+                        raise
+                    name = f"{u.owner}/{u.repo}@{u.ref}"
+                    raise ValueError(f"{name} doesn't exist on GitHub") from exc
     return resolved
 
 
@@ -187,10 +193,19 @@ async def open_pr_for_edits(
         # 422 = the branch exists (an earlier attempt), or GitHub rejected the name: then this 404s.
         await gh.get_ref_sha(owner, repo, branch)
         resuming = True
+    skipped: set[str] = set()
     for edit in edits:
         blob_sha = edit.blob_sha
         if resuming:
-            current = await gh.get_file(owner, repo, edit.path, ref=branch)
+            try:
+                current = await gh.get_file(owner, repo, edit.path, ref=branch)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:
+                    raise
+                # Added to the base after our branch was made. Adding it here too would conflict
+                # with that, so it's left for the next campaign.
+                skipped.add(edit.path)
+                continue
             if current["text"] == edit.new_text:
                 continue
             blob_sha = current["sha"]
@@ -204,7 +219,9 @@ async def open_pr_for_edits(
             sha=blob_sha,
         )
     lines = [
-        f"- `{_md_inline(e.path)}`: " + "; ".join(_md_inline(c) for c in e.changes) for e in edits
+        f"- `{_md_inline(e.path)}`: " + "; ".join(_md_inline(c) for c in e.changes)
+        for e in edits
+        if e.path not in skipped
     ]
     body = rationale + "\n\n" + "\n".join(lines)
     return await gh.create_pull_request(

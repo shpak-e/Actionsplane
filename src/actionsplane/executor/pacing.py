@@ -5,7 +5,8 @@ campaigns, lanes and worker replicas draw from the same two counters in Redis.
 
 The counters cover fixed windows. Any minute touches at most two one-minute windows and any hour at
 most seven ten-minute ones, so these numbers stay under GitHub's limits (70 and 490) however the
-windows happen to fall. That is 420 writes an hour, or about 140 one-file PRs.
+windows happen to fall. That is 420 writes an hour, or about 140 one-file PRs. The exception is a
+repo with 34 or more changed files: it books one full minute and then writes more than that.
 """
 
 from __future__ import annotations

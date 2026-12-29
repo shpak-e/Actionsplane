@@ -42,6 +42,7 @@ app.add_typer(campaign_app, name="campaign")
 console = Console()
 
 _POLL_SECONDS = 2.0
+_MAX_FAILED_POLLS = 5
 
 _SEVERITY_STYLE = {
     Severity.CRITICAL: "bold red",
@@ -284,16 +285,39 @@ def campaign_create(
     with _api() as api:
         body = {"name": name, "operation": op, "repo_ids": repo_ids}
         data = _campaign_or_exit(api.post("/api/v1/campaigns", json=body))
-        console.print(
-            f"Campaign [bold]{data['id']}[/] created. Previewing {len(repo_ids)} repo(s)…"
-        )
-        while data["status"] == "pending":
-            time.sleep(_POLL_SECONDS)
-            url = f"/api/v1/campaigns/{data['id']}"
-            data = _campaign_or_exit(api.get(url, params={"diffs": "false"}))
+        console.print(f"Campaign [bold]{data['id']}[/] created, previewing…")
+        data = _wait_for_preview(api, data)
     _print_campaign(data)
     if data["status"] == "failed":
         raise typer.Exit(1)
+
+
+def _wait_for_preview(api: httpx.Client, data: dict) -> dict:
+    url, failures, warned, done = f"/api/v1/campaigns/{data['id']}", 0, False, 0
+    while data["status"] == "pending":
+        time.sleep(_POLL_SECONDS)
+        try:
+            resp = api.get(url, params={"diffs": "false"})
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            failures += 1
+            if failures < _MAX_FAILED_POLLS:
+                continue
+            console.print(
+                f"[red]Lost contact with the API:[/] {escape(str(exc))}\n"
+                "The preview keeps running on the server. Check it with:\n"
+                f"  actionsplane campaign status {data['id']}"
+            )
+            raise typer.Exit(1) from exc
+        data, failures = resp.json(), 0
+        if not data.get("worker_seen", True) and not warned:
+            warned = True
+            console.print("[yellow]The background worker isn't running, so nothing happens yet.[/]")
+        finished = sum(t["status"] not in ("pending", "previewing") for t in data["targets"])
+        if finished > done:
+            done = finished
+            console.print(f"[dim]{done} of {len(data['targets'])} previewed[/]")
+    return data
 
 
 @campaign_app.command("status")

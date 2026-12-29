@@ -40,6 +40,7 @@ const preview: Campaign = {
   targets: [
     target({ id: 1, status: "dry-run-ok", diff_preview: longDiff, has_diff: true }),
   ],
+  worker_seen: true,
   verification: null,
 };
 

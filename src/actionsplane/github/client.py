@@ -433,7 +433,11 @@ class GitHubClient:
         decoded = base64.b64decode(data["content"])
         if len(decoded) > _MAX_FILE_BYTES:  # defensive: trust the bytes, not the reported size
             raise ValueError(f"file {path!r} decoded to {len(decoded)} bytes (> cap)")
-        return {"text": decoded.decode("utf-8"), "sha": data["sha"]}
+        try:
+            text = decoded.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path} isn't UTF-8 text") from exc
+        return {"text": text, "sha": data["sha"]}
 
     async def get_commit_sha(self, owner: str, repo: str, ref: str) -> str:
         """Resolve a tag/branch/ref to its full commit SHA (for pin-to-SHA)."""

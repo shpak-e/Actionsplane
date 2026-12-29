@@ -1236,6 +1236,25 @@ async def claim_lease(
     return result.rowcount == 1
 
 
+# How the API knows a worker is running. Renewed every minute (``worker.campaign_pump``).
+_WORKER_HEARTBEAT = "worker:heartbeat"
+
+
+async def beat_worker_heartbeat(session: AsyncSession) -> None:
+    # One fixed holder: any replica being alive is enough.
+    await claim_lease(
+        session, name=_WORKER_HEARTBEAT, holder="worker", ttl_seconds=180, refresh=True
+    )
+
+
+async def worker_seen(session: AsyncSession) -> bool:
+    """True if a background worker was alive in the last three minutes."""
+    stmt = select(Lease.name).where(
+        Lease.name == _WORKER_HEARTBEAT, Lease.expires_at > datetime.now(UTC)
+    )
+    return (await session.scalar(stmt)) is not None
+
+
 async def prune_run_payloads(
     session: AsyncSession, *, cutoff: datetime, batch_size: int = 500
 ) -> int:

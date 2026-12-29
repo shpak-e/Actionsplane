@@ -45,6 +45,17 @@ export function useCampaignAction<Input>(ask: (input: Input) => Promise<Campaign
   });
 }
 
+/**
+ * Why the last thing the person asked for was refused. Only the last one: an older refusal says
+ * nothing about what is on the screen now.
+ */
+export function lastRefusal(
+  ...actions: { submittedAt: number; isError: boolean; error: Error | null }[]
+): string | null {
+  const last = actions.reduce((a, b) => (b.submittedAt > a.submittedAt ? b : a));
+  return last.isError ? (last.error?.message ?? null) : null;
+}
+
 /** A repo's diff, loaded when it's needed: a big campaign has too many to send with every poll. */
 export function useTargetDiff(campaignId: number | null, targetId: number | null, wanted: boolean) {
   return useQuery({
