@@ -1,19 +1,22 @@
 import { expect, test } from "./fixtures";
 
-/** Every tab, its heading, and text from its mocked data (Docs has none, so its own text). */
+/**
+ * Every tab, its heading, and text that appears only once its data has loaded: one per panel that
+ * fetches its own. Docs is static, so it lists its own text.
+ */
 const TABS = [
-  { tab: "Runs", heading: "Workflow runs", shows: "#128" },
-  { tab: "Pipelines", heading: "Pipelines", shows: "ci → deploy" },
-  { tab: "Cost", heading: "Cost & time", shows: "nightly-build" },
-  { tab: "Security", heading: "Security posture", shows: "actions/checkout@v4 is not pinned" },
-  { tab: "Drift", heading: "Workflow drift", shows: ".github/workflows/release.yml" },
-  { tab: "Radar", heading: "Deprecation radar", shows: "ubuntu-22.04" },
-  { tab: "Advisories", heading: "Advisory watch", shows: "GHSA-aaaa-bbbb-cccc" },
-  { tab: "Policy", heading: "Policy readiness", shows: "use unpinned actions" },
-  { tab: "Campaigns", heading: "Campaigns", shows: "Pin all actions" },
-  { tab: "Activity", heading: "Activity", shows: "campaign:7" },
-  { tab: "Settings", heading: "Settings", shows: "Platform alerts" },
-  { tab: "Docs", heading: "Documentation", shows: "What ActionsPlane is" },
+  { tab: "Runs", heading: "Workflow runs", shows: ["#128"] },
+  { tab: "Pipelines", heading: "Pipelines", shows: ["ci → deploy"] },
+  { tab: "Cost", heading: "Cost & time", shows: ["nightly-build"] },
+  { tab: "Security", heading: "Security posture", shows: ["actions/checkout@v4 is not pinned", "Open findings"] },
+  { tab: "Drift", heading: "Workflow drift", shows: [".github/workflows/release.yml"] },
+  { tab: "Radar", heading: "Deprecation radar", shows: ["ubuntu-22.04"] },
+  { tab: "Advisories", heading: "Advisory watch", shows: ["GHSA-aaaa-bbbb-cccc"] },
+  { tab: "Policy", heading: "Policy readiness", shows: ["use unpinned actions", "Requiring checks"] },
+  { tab: "Campaigns", heading: "Campaigns", shows: ["Pin all actions"] },
+  { tab: "Activity", heading: "Activity", shows: ["campaign:7"] },
+  { tab: "Settings", heading: "Settings", shows: ["Platform alerts"] },
+  { tab: "Docs", heading: "Documentation", shows: ["What ActionsPlane is"] },
 ];
 
 test("every tab opens and shows its data", async ({ page }) => {
@@ -31,7 +34,7 @@ test("every tab opens and shows its data", async ({ page }) => {
     await test.step(tab, async () => {
       await rail.getByTitle(new RegExp(`^${tab} —`)).click();
       await expect(main.getByRole("heading", { name: heading, exact: true, level: 2 })).toBeVisible();
-      await expect(main.getByText(shows).first()).toBeVisible();
+      for (const text of shows) await expect(main.getByText(text).first()).toBeVisible();
       await expect(main.getByText("Couldn’t load")).toHaveCount(0);
     });
   }
