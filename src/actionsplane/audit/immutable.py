@@ -19,13 +19,15 @@ if TYPE_CHECKING:
     from actionsplane.github.client import GitHubClient
 
 
-async def resolve_immutable_refs(gh: GitHubClient, uses_refs: Iterable[str]) -> frozenset[str]:
+async def resolve_immutable_refs(
+    gh: GitHubClient, uses_refs: Iterable[str], *, strict: bool = False
+) -> frozenset[str]:
     """Return the ``owner/repo@ref`` keys among ``uses_refs`` proven to be immutable releases.
 
     One API call per *distinct* tag-pinned ref (deduped); SHA/branch/local/docker refs are skipped
     for free. A lookup failure resolves to "not immutable" (see ``is_immutable_release``), so this
     only ever shrinks the flagged/rewritten set on solid evidence — never expands the safe set on a
-    guess.
+    guess. With ``strict``, a failure that may pass (a 5xx, a timeout, a rate limit) is raised.
     """
     candidates: dict[str, tuple[str, str, str]] = {}
     for raw in uses_refs:
@@ -35,6 +37,6 @@ async def resolve_immutable_refs(gh: GitHubClient, uses_refs: Iterable[str]) -> 
 
     immutable: set[str] = set()
     for key, (owner, repo, tag) in candidates.items():
-        if await gh.is_immutable_release(owner, repo, tag):
+        if await gh.is_immutable_release(owner, repo, tag, strict=strict):
             immutable.add(key)
     return frozenset(immutable)

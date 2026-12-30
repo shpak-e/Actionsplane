@@ -48,6 +48,10 @@ class Repo(Base):
     default_branch: Mapped[str] = mapped_column(String(255), default="main")
     watched: Mapped[bool] = mapped_column(Boolean, default=True)
     archived: Mapped[bool] = mapped_column(Boolean, default=False)
+    # The regression check fails instead of warning. Only an operator changes it.
+    block_regressions: Mapped[bool] = mapped_column(default=False, server_default=false())
+    # Why the last sweep couldn't check this repo's pull requests.
+    regression_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     installation: Mapped[Installation] = relationship(back_populates="repos")
 
@@ -215,9 +219,74 @@ class CampaignFinding(Base):
     fingerprint: Mapped[str] = mapped_column(String(64))
     finding_type: Mapped[str] = mapped_column(String(64))
     severity: Mapped[str] = mapped_column(String(16))
+    # When an audit first confirmed it was gone. Stays set if the finding comes back later, so one
+    # regression that gets through doesn't end the protection against the next.
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     __table_args__ = (
         UniqueConstraint("campaign_id", "fingerprint", name="uq_campaign_fingerprint"),
     )
+
+
+class RegressionCheck(Base):
+    """The regression check of one pull request: what it last said, and whether it's due again."""
+
+    __tablename__ = "regression_checks"
+    __table_args__ = (
+        UniqueConstraint("repo_id", "pr_number", name="uq_regression_check_pr"),
+        # The worker looks for due checks every minute.
+        Index("ix_regression_checks_open", "open", "repo_id"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    repo_id: Mapped[int] = mapped_column(ForeignKey("repos.id"))
+    pr_number: Mapped[int] = mapped_column(BigInteger)
+    open: Mapped[bool] = mapped_column(default=True)
+    # Due while ``requests`` is ahead of ``handled``. A request that arrives during a check leaves
+    # it due, so the check runs once more.
+    requests: Mapped[int] = mapped_column(Integer, default=1)
+    handled: Mapped[int] = mapped_column(Integer, default=0)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)  # failures in a row
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When to assume the worker running it died.
+    claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)  # why the last try failed
+
+    # What the last finished check saw and said. All null until there was one.
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    base_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    head_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The commit it was at before (or when it closed), until other PRs there are asked for again.
+    left_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    check_run_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    conclusion: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    blocking: Mapped[bool | None] = mapped_column(nullable=True)
+    protected: Mapped[list | None] = mapped_column(JSONB, nullable=True)  # finding types
+    regressions: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # Something was left out because the base branch has the same problem at the moment.
+    excused: Mapped[bool] = mapped_column(default=False, server_default=false())
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AcceptedRegression(Base):
+    """One regression an operator let through, in one pull request."""
+
+    __tablename__ = "accepted_regressions"
+    __table_args__ = (
+        UniqueConstraint("repo_id", "pr_number", "fingerprint", name="uq_accepted_regression"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    repo_id: Mapped[int] = mapped_column(ForeignKey("repos.id"))
+    pr_number: Mapped[int] = mapped_column(BigInteger)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(Text)
+    accepted_by: Mapped[str] = mapped_column(String(255))
+    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class WorkflowRelation(Base):

@@ -5,6 +5,38 @@ export interface Repo {
   default_branch: string;
   watched: boolean;
   archived: boolean;
+  /** The regression check fails on a pull request instead of warning. */
+  block_regressions: boolean;
+  /** Why this repo's pull requests can't be checked at all. */
+  regression_error: string | null;
+}
+
+export interface Regression {
+  fingerprint: string;
+  finding_type: string;
+  severity: string;
+  path: string;
+  ref: string | null;
+  message: string;
+  accepted: { accepted_by: string; accepted_at: string; reason: string } | null;
+}
+
+/** The regression check of one open pull request. */
+export interface RegressionCheck {
+  id: number;
+  repo_id: number;
+  owner: string;
+  name: string;
+  pr_number: number;
+  title: string | null;
+  url: string | null;
+  blocking: boolean;
+  conclusion: string | null;
+  checked_at: string | null;
+  /** It's about to run again, so the rest may be out of date. */
+  updating: boolean;
+  error: string | null;
+  regressions: Regression[];
 }
 
 export interface Workflow {

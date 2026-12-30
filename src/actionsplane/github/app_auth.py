@@ -12,7 +12,7 @@ Installation tokens are cached until shortly before expiry so we don't mint one 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import httpx
@@ -38,6 +38,8 @@ def build_app_jwt(app_id: int, private_key_pem: str, *, now: int | None = None) 
 class InstallationToken:
     token: str
     expires_at: datetime
+    # What the account owner approved, e.g. {"checks": "write"}. None if GitHub didn't say.
+    permissions: dict[str, str] | None = field(default=None, hash=False)
 
     def is_expired(self, *, at: datetime | None = None) -> bool:
         now = at or datetime.now(UTC)
@@ -68,7 +70,11 @@ async def fetch_installation_token(
     )
     resp.raise_for_status()
     data = resp.json()
-    return InstallationToken(token=data["token"], expires_at=_parse_expiry(data["expires_at"]))
+    return InstallationToken(
+        token=data["token"],
+        expires_at=_parse_expiry(data["expires_at"]),
+        permissions=data.get("permissions"),
+    )
 
 
 def load_private_key() -> str:

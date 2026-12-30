@@ -36,6 +36,8 @@ from actionsplane.api.auth import (
     resolve_identity_detached,
 )
 from actionsplane.api.schemas import (
+    AcceptedOut,
+    AcceptRegressionIn,
     AdvisoryReportOut,
     ApiTokenCreate,
     ApiTokenCreated,
@@ -69,6 +71,9 @@ from actionsplane.api.schemas import (
     PipelineGraphOut,
     PolicySimulateIn,
     RadarReportOut,
+    RegressionBlockingIn,
+    RegressionCheckOut,
+    RegressionOut,
     RepoAddIn,
     RepoOut,
     RequireCheckIn,
@@ -97,7 +102,13 @@ from actionsplane.audit.scorecard import build_scorecard
 from actionsplane.audit.service import audit_repo
 from actionsplane.config import get_settings
 from actionsplane.db.base import get_session, get_sessionmaker
-from actionsplane.db.models import Campaign, CampaignTarget
+from actionsplane.db.models import (
+    AcceptedRegression,
+    Campaign,
+    CampaignTarget,
+    RegressionCheck,
+    Repo,
+)
 from actionsplane.db.repository import (
     campaign_target_counts,
     campaign_verification,
@@ -135,6 +146,7 @@ from actionsplane.db.repository import (
     metrics_records,
     open_findings,
     record_write_audit,
+    set_block_regressions,
     set_repo_watched,
     snapshot_campaign_findings,
     upsert_installation,
@@ -170,9 +182,10 @@ from actionsplane.offline import last_sync, sync_offline
 from actionsplane.offline.sync import OFFLINE_INSTALLATION_ID, sync_repo
 from actionsplane.policy import Policy
 from actionsplane.policy.service import simulate_policy
+from actionsplane.regressions import store as regression_store
 from actionsplane.relations import build_pipeline_graph
 from actionsplane.reporting import build_campaign_evidence, evidence_zip
-from actionsplane.sync.queue import wake_campaign_lanes
+from actionsplane.sync.queue import queue_regression_checks, wake_campaign_lanes
 
 log = logging.getLogger(__name__)
 
@@ -309,6 +322,123 @@ async def remove_repo_endpoint(
     )
     await session.commit()
     return {"status": "removed", "repo_id": repo_id}
+
+
+async def _queue_checks(checks: list[RegressionCheck]) -> None:
+    try:
+        await queue_regression_checks(checks)
+    except Exception:  # they are saved as due, so the worker starts them within a minute
+        log.warning("couldn't queue regression checks", exc_info=True)
+
+
+@router.post("/repos/{repo_id}/regression-blocking", response_model=RepoOut)
+async def regression_blocking_endpoint(
+    repo_id: int,
+    body: RegressionBlockingIn,
+    session: AsyncSession = Depends(get_session),
+    actor: str = Depends(require_configured_operate),
+) -> RepoOut:
+    """Make a repo's regression check fail (block) or only warn. Its open PRs are checked again."""
+    repo = await get_repo(session, repo_id)
+    if repo is None or not repo.watched:
+        raise HTTPException(404, "repository not found")
+    checks: list[RegressionCheck] = []
+    if repo.block_regressions != body.enabled:
+        await set_block_regressions(session, repo_id, body.enabled)
+        checks = await regression_store.request_all_open(session, repo_id)
+        await record_write_audit(
+            session,
+            actor=actor,
+            action="regression.block" if body.enabled else "regression.warn",
+            target=f"repo:{repo.owner}/{repo.name}",
+        )
+        await session.commit()
+        await session.refresh(repo)
+    await _queue_checks(checks)
+    return RepoOut.model_validate(repo, from_attributes=True)
+
+
+@router.get("/regressions", response_model=list[RegressionCheckOut])
+async def list_regressions_endpoint(
+    session: AsyncSession = Depends(get_session),
+) -> list[RegressionCheckOut]:
+    """Open PRs that bring back a fixed problem, or whose check couldn't be run."""
+    accepted = await regression_store.accepted_in_open(session)
+    return [
+        _regression_check_out(check, repo, accepted.get((repo.id, check.pr_number), {}))
+        for check, repo in await regression_store.list_open(session)
+    ]
+
+
+def _regression_check_out(
+    check: RegressionCheck, repo: Repo, accepted: dict[str, AcceptedRegression]
+) -> RegressionCheckOut:
+    return RegressionCheckOut(
+        id=check.id,
+        repo_id=repo.id,
+        owner=repo.owner,
+        name=repo.name,
+        pr_number=check.pr_number,
+        title=check.title,
+        url=check.url,
+        blocking=repo.block_regressions,
+        conclusion=check.conclusion,
+        checked_at=check.checked_at,
+        updating=check.requests > check.handled,
+        error=check.error,
+        regressions=[
+            RegressionOut(
+                **row,
+                accepted=AcceptedOut.model_validate(accepted[row["fingerprint"]])
+                if row["fingerprint"] in accepted
+                else None,
+            )
+            for row in check.regressions or []
+        ],
+    )
+
+
+@router.post("/regressions/{check_id}/accept", response_model=RegressionCheckOut)
+async def accept_regression_endpoint(
+    check_id: int,
+    body: AcceptRegressionIn,
+    session: AsyncSession = Depends(get_session),
+    actor: str = Depends(require_configured_operate),
+) -> RegressionCheckOut:
+    """Let one regression through in one PR. The reason goes in the activity log."""
+    check = await session.get(RegressionCheck, check_id)
+    row = next(
+        (
+            r
+            for r in (check.regressions if check else None) or []
+            if r["fingerprint"] == body.fingerprint
+        ),
+        None,
+    )
+    if check is None or not check.open or row is None:
+        raise HTTPException(404, "this pull request no longer has that regression")
+    repo = await get_repo(session, check.repo_id)
+    if await regression_store.accept(
+        session, check, fingerprint=body.fingerprint, reason=body.reason, actor=actor
+    ):
+        await record_write_audit(
+            session,
+            actor=actor,
+            action="regression.accept",
+            target=f"{repo.owner}/{repo.name}#{check.pr_number}",
+            detail={
+                "reason": body.reason,
+                "finding_type": row["finding_type"],
+                "path": row["path"],
+                "ref": row["ref"],
+                "url": check.url,
+            },
+        )
+        check = await regression_store.request(session, repo.id, check.pr_number)
+    await session.commit()
+    await _queue_checks([check])
+    accepted = await regression_store.accepted_in(session, repo.id, check.pr_number)
+    return _regression_check_out(check, repo, accepted)
 
 
 @router.get("/repos/{repo_id}/workflows", response_model=list[WorkflowOut])

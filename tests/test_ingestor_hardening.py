@@ -225,3 +225,23 @@ def test_valid_uuid_delivery_accepted(app):
         r = _post(client, body, delivery="72d3162e-cc78-11e3-81ab-4c9367dc0958")
     assert r.status_code == 200
     assert len(enqueue_calls) == 1
+
+
+@pytest.mark.parametrize("event", ["check_run", "check_suite"])
+def test_of_the_check_events_only_a_rerun_is_passed_on(app, event):
+    """GitHub sends these for every check on every push, to any App that may write checks."""
+    application, calls, seen, _ = app
+    with TestClient(application) as client:
+        ignored = _post(client, b'{"action": "completed"}', event=event, delivery="d-1")
+        rerun = _post(client, b'{"action": "rerequested"}', event=event, delivery="d-2")
+    assert ignored.json()["status"] == "ignored"
+    assert rerun.json()["status"] == "accepted"
+    assert [c[2] for c in calls] == ["d-2"]
+    assert seen == {"d-2"}
+
+
+def test_pull_request_events_are_passed_on(app):
+    application, calls, _, _ = app
+    with TestClient(application) as client:
+        _post(client, b'{"action": "opened"}', event="pull_request")
+    assert [c[0] for c in calls] == ["pull_request"]

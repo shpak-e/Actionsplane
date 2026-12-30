@@ -75,4 +75,4 @@ async def client_for_installation(
     cache = _caches.get(installation_id)
     if cache is None:
         cache = _caches.setdefault(installation_id, InstallationCache())
-    return GitHubClient(cached.token, client=http, cache=cache)
+    return GitHubClient(cached.token, client=http, cache=cache, permissions=cached.permissions)

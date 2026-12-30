@@ -2,9 +2,10 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { promptForToken } from "../lib/auth";
+import { rulesUrl } from "../lib/github";
 import { useWriteGate } from "../hooks/useWriteGate";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { EmptyState, ErrorBanner, IconCheck, IconRepo, IconX, TableSkeleton } from "./ui";
+import { EmptyState, ErrorBanner, ExternalLink, IconCheck, IconRepo, IconX, TableSkeleton } from "./ui";
 import type { Repo } from "../types";
 
 export function ReposTab() {
@@ -12,6 +13,7 @@ export function ReposTab() {
   const gate = useWriteGate("operate");
   const [spec, setSpec] = useState("");
   const [removing, setRemoving] = useState<Repo | null>(null);
+  const [blocking, setBlocking] = useState<Repo | null>(null);
 
   const { data: repos = [], isPending, isError, error } = useQuery({
     queryKey: ["allRepos"],
@@ -42,6 +44,15 @@ export function ReposTab() {
     onSuccess: async () => {
       await refresh();
       setRemoving(null);
+    },
+  });
+
+  const setBlock = useMutation({
+    mutationFn: ({ repo, enabled }: { repo: Repo; enabled: boolean }) =>
+      api.setRegressionBlocking(repo.id, enabled),
+    onSuccess: async () => {
+      await Promise.all([refresh(), qc.invalidateQueries({ queryKey: ["regressions"] })]);
+      setBlocking(null);
     },
   });
 
@@ -102,6 +113,12 @@ export function ReposTab() {
         </div>
       )}
 
+      {setBlock.isError && !blocking && (
+        <div className="toast err" style={{ marginBottom: 16 }}>
+          <IconX /> {setBlock.error.message}
+        </div>
+      )}
+
       {isError ? (
         <ErrorBanner error={error} />
       ) : isPending ? (
@@ -118,6 +135,9 @@ export function ReposTab() {
                 <th>Repository</th>
                 <th>Default branch</th>
                 <th>Status</th>
+                <th title="What happens when a pull request brings back a problem that a campaign already fixed">
+                  Regression check
+                </th>
                 <th aria-label="actions" />
               </tr>
             </thead>
@@ -138,6 +158,29 @@ export function ReposTab() {
                       </span>
                     ) : (
                       <span className="badge neutral">removed</span>
+                    )}
+                  </td>
+                  <td>
+                    {r.watched && (
+                      <>
+                        {r.block_regressions ? "Blocks" : "Warns"}
+                        {gate.ok && (
+                          <button
+                            className="link-cell regression-switch"
+                            disabled={setBlock.isPending}
+                            onClick={() => {
+                              setBlock.reset();
+                              if (r.block_regressions) setBlock.mutate({ repo: r, enabled: false });
+                              else setBlocking(r);
+                            }}
+                          >
+                            {r.block_regressions ? "Only warn" : "Block instead"}
+                          </button>
+                        )}
+                        {r.regression_error && (
+                          <div className="regression-error">Not working: {r.regression_error}</div>
+                        )}
+                      </>
                     )}
                   </td>
                   <td className="actions">
@@ -184,6 +227,42 @@ export function ReposTab() {
             ActionsPlane stops auditing this repository and stops tracking its open campaign pull
             requests. Nothing changes on GitHub, and you can re-add it at any time.
           </p>
+          {removing.block_regressions && (
+            <p>
+              First, <ExternalLink href={rulesUrl(removing)}>on GitHub</ExternalLink>, stop requiring
+              the ActionsPlane regression check. Otherwise its pull requests wait for a check that
+              never comes.
+            </p>
+          )}
+        </ConfirmDialog>
+      )}
+
+      {blocking && (
+        <ConfirmDialog
+          title={`Block pull requests in ${blocking.owner}/${blocking.name}?`}
+          confirmLabel="Turn on blocking"
+          busyLabel="Turning on…"
+          busy={setBlock.isPending}
+          error={setBlock.error}
+          onConfirm={() => setBlock.mutate({ repo: blocking, enabled: true })}
+          onCancel={() => setBlocking(null)}
+        >
+          <p>
+            The check will fail when a pull request brings back a problem that a campaign already
+            fixed here. An operator can still accept a single one, with a reason.
+          </p>
+          <p>
+            To stop the merge, GitHub must also require the check. In the{" "}
+            <ExternalLink href={rulesUrl(blocking)}>repository's rules</ExternalLink>, require{" "}
+            <strong>ActionsPlane regression check</strong> and choose your ActionsPlane GitHub App as
+            its source, so that nothing else can pass for it. New pull requests then can't be merged
+            while ActionsPlane is down.
+          </p>
+          {blocking.regression_error && (
+            <p>
+              <strong>The check isn't working here right now:</strong> {blocking.regression_error}
+            </p>
+          )}
         </ConfirmDialog>
       )}
     </section>

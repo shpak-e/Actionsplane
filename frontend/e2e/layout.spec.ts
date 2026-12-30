@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import type { Campaign, DriftDetail, Finding, Mode } from "../src/types";
+import type { Campaign, DriftDetail, Finding, Mode, RegressionCheck } from "../src/types";
 import { target } from "./campaignServer";
 import { expect, test } from "./fixtures";
 import { finding, mode, radar } from "./mocks";
@@ -44,6 +44,45 @@ const preview: Campaign = {
   verification: null,
 };
 
+const regression: RegressionCheck = {
+  id: 81,
+  repo_id: 1,
+  owner: "demo-org",
+  name: "payments-api",
+  pr_number: 42,
+  title: "Build and publish the container images with the new shared setup action",
+  url: "https://github.com/demo-org/payments-api/pull/42",
+  blocking: true,
+  conclusion: "failure",
+  checked_at: "2026-01-05T00:00:00Z",
+  updating: false,
+  error: null,
+  regressions: [
+    {
+      fingerprint: "f1",
+      finding_type: "unpinned_action",
+      severity: "medium",
+      path: ".github/workflows/build-and-publish-container-images.yml",
+      ref: "docker/setup-buildx-action@v3",
+      message: "",
+      accepted: null,
+    },
+    {
+      fingerprint: "f2",
+      finding_type: "unpinned_action",
+      severity: "medium",
+      path: ".github/workflows/build-and-publish-container-images.yml",
+      ref: "docker/build-push-action@v5",
+      message: "",
+      accepted: {
+        accepted_by: "token:ci-admin",
+        accepted_at: "2026-01-05T01:00:00Z",
+        reason: "The vendor only signs tags, and the team pins it again after the release",
+      },
+    },
+  ],
+};
+
 /**
  * Boxes whose content overflows them and can't be scrolled to. Text shortened with an ellipsis is
  * left out, because it's meant to be cut.
@@ -65,6 +104,7 @@ function cutOff(page: Page): Promise<string[]> {
 
 test.beforeEach(({ mocks }) => {
   mocks["GET /findings"] = { items: manyFindings, total: manyFindings.length };
+  mocks["GET /regressions"] = [regression];
   mocks["POST /campaigns"] = preview;
   mocks["GET /campaigns/70/targets/1"] = preview.targets[0];
 });

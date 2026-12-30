@@ -54,6 +54,8 @@ function Guide() {
         <dd><strong>Observe.</strong> Live run history (filter by repo, workflow, status) and a cross-repo graph of how workflows trigger and call each other.</dd>
         <dt>Security</dt>
         <dd><strong>Audit.</strong> Supply-chain &amp; hygiene findings with a posture score. Each fixable finding has a <strong>Fix ▸</strong> button that opens a PR (e.g. pin an action to a SHA, add a least-privilege permissions block).</dd>
+        <dt>Regression check</dt>
+        <dd><strong>Audit.</strong> Every pull request in a watched repo gets an <em>ActionsPlane regression check</em>. It warns when the pull request brings back a type of problem that a campaign already fixed there. <em>Settings → Repositories</em> can make it block instead, and <em>Security</em> lists the pull requests and lets an operator accept a single one.</dd>
         <dt>Drift</dt>
         <dd><strong>Audit.</strong> How far each workflow has diverged from its canonical template. Click a row for a side-by-side diff.</dd>
         <dt>Radar</dt>

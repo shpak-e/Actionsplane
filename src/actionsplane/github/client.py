@@ -46,7 +46,7 @@ _OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 def _check_owner_repo(owner: str, repo: str) -> None:
     for seg, kind in ((owner, "owner"), (repo, "repo")):
-        if not _OWNER_REPO_RE.match(seg):
+        if not _OWNER_REPO_RE.match(seg) or seg in (".", ".."):
             raise ValueError(f"invalid {kind} segment {seg!r}")
 
 
@@ -140,12 +140,22 @@ _MAX_RATE_LIMIT_WAIT = timedelta(hours=1)
 _DEFAULT_RATE_LIMIT_WAIT = timedelta(minutes=1)
 
 
+class RateLimitLowError(Exception):
+    """The installation's hourly requests are nearly used up; ``until`` is when they refill."""
+
+    def __init__(self, until: datetime) -> None:
+        super().__init__("GitHub's hourly limit is nearly used up")
+        self.until = until
+
+
 def rate_limited_until(exc: Exception) -> datetime | None:
-    """When to try again if GitHub refused a call because of a rate limit; None for anything else.
+    """When to try again if a call ran into a rate limit; None for anything else.
 
     A 403 is also how GitHub refuses a missing permission, so one only counts as a rate limit when
     the response says so (its headers, or its message for a secondary limit).
     """
+    if isinstance(exc, RateLimitLowError):
+        return exc.until
     if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code not in (403, 429):
         return None
     headers, now = exc.response.headers, datetime.now(UTC)
@@ -165,6 +175,34 @@ def rate_limited_until(exc: Exception) -> datetime | None:
     return now + min(max(wait, timedelta(seconds=1)), _MAX_RATE_LIMIT_WAIT)
 
 
+def failure_reason(exc: Exception) -> str:
+    """Why work on GitHub failed, in words a person can act on."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        try:
+            body = exc.response.json()
+            message = body.get("message") or "no details"
+            # "Validation Failed" on its own says nothing; the errors say what was wrong.
+            errors = [
+                text
+                for e in body.get("errors") or []
+                if (text := e.get("message") if isinstance(e, dict) else str(e))
+            ]
+        except (ValueError, AttributeError, TypeError):
+            message, errors = "no details", []
+        details = f" ({'; '.join(errors)})" if errors else ""
+        return f"GitHub answered {exc.response.status_code}: {message}{details}"[:500]
+    if isinstance(exc, TimeoutError | httpx.TimeoutException):
+        return "GitHub took too long to answer"
+    if isinstance(exc, httpx.HTTPError):
+        return "couldn't reach GitHub"
+    # Ours: raised with a message for people. Anything else is a bug or the database, and its text
+    # can hold SQL or addresses.
+    ours = (RuntimeError, ValueError, PermissionError, NotImplementedError, RateLimitLowError)
+    if type(exc) in ours:
+        return str(exc)[:500]
+    return f"unexpected error ({type(exc).__name__}), see the worker's log"
+
+
 class GitHubClient:
     """Authenticated client for one installation token."""
 
@@ -175,8 +213,10 @@ class GitHubClient:
         client: httpx.AsyncClient,
         api_url: str | None = None,
         cache: InstallationCache | None = None,
+        permissions: dict[str, str] | None = None,
     ) -> None:
         self._client = client
+        self.permissions = permissions  # of the installation token; None = unknown
         # Live-validation cassette capture (runbook §6); no-op unless ACTIONSPLANE_RECORD_DIR set.
         record_dir = get_settings().record_dir
         if record_dir:
@@ -194,6 +234,16 @@ class GitHubClient:
     def rate_budget(self) -> RateBudget:
         """Immutable snapshot of the last-observed rate-limit budget for this client's token."""
         return self._cache.rate_budget
+
+    def leave_reserve(self) -> None:
+        """Raise ``RateLimitLowError`` if only the reserve for webhooks and sweeps is left."""
+        budget = self.rate_budget
+        if (
+            budget.below(get_settings().rate_limit_floor)
+            and budget.reset_at is not None
+            and budget.reset_at > datetime.now(UTC)
+        ):
+            raise RateLimitLowError(budget.reset_at)
 
     def _note_rate_headers(self, headers: httpx.Headers) -> None:
         """Record the X-RateLimit-* headers, ignoring absent/garbled values."""
@@ -448,16 +498,27 @@ class GitHubClient:
         resp.raise_for_status()
         return resp.text.strip()
 
-    async def is_immutable_release(self, owner: str, repo: str, tag: str) -> bool:
+    async def is_immutable_release(
+        self, owner: str, repo: str, tag: str, *, strict: bool = False
+    ) -> bool:
         """True if ``tag`` is a GitHub *immutable release* (GA 2025-10) — a tamper-proof tag.
 
         Authoritative signal: the release object's ``immutable`` boolean (releases-by-tag endpoint).
         A tag with no release (404) is not immutable. Any other error is treated as "not proven
-        immutable" so a transient failure never downgrades the audit into a false all-clear.
+        immutable" so a transient failure never downgrades the audit into a false all-clear. The
+        audit looks again in a few hours; a caller that doesn't can ask with ``strict`` to have a
+        failure that may pass raised.
         """
         try:
-            data = await self._get_json(f"{self._repo(owner, repo)}/releases/tags/{quote(tag)}")
-        except httpx.HTTPError:  # incl. HTTPStatusError: 404 = no such release
+            url = f"{self._repo(owner, repo)}/releases/tags/{quote(tag)}"
+        except ValueError:  # a workflow can say anything; no repo has this name
+            return False
+        try:
+            data = await self._get_json(url)
+        except httpx.HTTPError as exc:  # incl. HTTPStatusError: 404 = no such release
+            refused = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500
+            if strict and (not refused or rate_limited_until(exc)):
+                raise
             return False
         return isinstance(data, dict) and data.get("immutable") is True
 
@@ -528,6 +589,63 @@ class GitHubClient:
         """One PR's state (ETag-cached, so polling an unchanged PR costs no rate budget)."""
         body = await self._get_json(f"{self._repo(owner, repo)}/pulls/{int(number)}")
         return body if isinstance(body, dict) else {}
+
+    async def list_open_pulls(self, owner: str, repo: str) -> list[dict[str, Any]]:
+        """Every open PR (ETag-cached, so asking again when nothing changed costs no budget)."""
+        out: list[dict[str, Any]] = []
+        async for page in self._get_paginated(
+            f"{self._repo(owner, repo)}/pulls", params={"state": "open", "per_page": 100}
+        ):
+            out.extend(p for p in page if isinstance(p, dict))
+        return out
+
+    async def get_merge_base(self, owner: str, repo: str, base: str, head: str) -> str | None:
+        """The commit where ``head`` left ``base``, or None if they share no history."""
+        resp = await self._client.get(
+            f"{self._repo(owner, repo)}/compare/{quote(base, safe='')}...{quote(head, safe='')}",
+            headers=self._headers,
+            params={"per_page": 1},  # we don't need the commits
+        )
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json()["merge_base_commit"]["sha"]
+
+    async def list_workflow_blobs(self, owner: str, repo: str, ref: str) -> dict[str, str]:
+        """``path -> content hash`` of every workflow file at a commit."""
+        try:
+            body = await self._get_json(
+                f"{self._repo(owner, repo)}/contents/.github/workflows", params={"ref": ref}
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            # No workflows at that commit, or no such commit? The second one raises here.
+            await self.get_commit_sha(owner, repo, ref)
+            return {}
+        return {
+            item["path"]: item["sha"]
+            for item in (body if isinstance(body, list) else [])
+            if item.get("type") == "file" and item["name"].endswith((".yml", ".yaml"))
+        }
+
+    async def create_check_run(self, owner: str, repo: str, *, head_sha: str, **fields) -> int:
+        """Post a check run on a commit; returns its id. Needs the ``checks: write`` permission."""
+        resp = await self._client.post(
+            f"{self._repo(owner, repo)}/check-runs",
+            headers=self._headers,
+            json={"head_sha": head_sha, **fields},
+        )
+        resp.raise_for_status()
+        return resp.json()["id"]
+
+    async def update_check_run(self, owner: str, repo: str, check_run_id: int, **fields) -> None:
+        resp = await self._client.patch(
+            f"{self._repo(owner, repo)}/check-runs/{int(check_run_id)}",
+            headers=self._headers,
+            json=fields,
+        )
+        resp.raise_for_status()
 
     async def rerun_run(self, owner: str, repo: str, run_id: int) -> None:
         """Re-run all jobs of a workflow run. Requires the ``actions: write`` permission.

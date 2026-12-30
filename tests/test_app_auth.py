@@ -60,7 +60,11 @@ async def test_fetch_installation_token():
         captured["auth"] = request.headers.get("authorization")
         return httpx.Response(
             201,
-            json={"token": "ghs_abc", "expires_at": "2026-05-24T17:00:00Z"},
+            json={
+                "token": "ghs_abc",
+                "expires_at": "2026-05-24T17:00:00Z",
+                "permissions": {"checks": "write"},
+            },
         )
 
     transport = httpx.MockTransport(handler)
@@ -70,6 +74,7 @@ async def test_fetch_installation_token():
         )
 
     assert result.token == "ghs_abc"
+    assert result.permissions == {"checks": "write"}
     assert result.expires_at == datetime(2026, 5, 24, 17, 0, 0, tzinfo=UTC)
     assert captured["url"] == "https://api.github.com/app/installations/999/access_tokens"
     assert captured["auth"] == "Bearer app.jwt.here"

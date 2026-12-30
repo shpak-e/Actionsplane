@@ -27,7 +27,7 @@ from actionsplane.db.models import Campaign, CampaignTarget, Repo
 from actionsplane.db.repository import get_campaign, get_repo, list_targets, record_write_audit
 from actionsplane.executor import campaign_queue, pacing
 from actionsplane.executor.service import dry_run_repo, open_pr_for_edits, pull_request_status
-from actionsplane.github.client import GitHubClient, rate_limited_until
+from actionsplane.github.client import GitHubClient, failure_reason, rate_limited_until
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
 from actionsplane.models.enums import TargetStatus
 from actionsplane.notifications import dispatch_once
@@ -52,41 +52,6 @@ def _dump_resolved(resolved: _Resolved) -> list[list[str]]:
 def _load_resolved(campaign: Campaign) -> _Resolved:
     rows = (campaign.params or {}).get("resolved", [])
     return {(o, r, ref): sha for o, r, ref, sha in rows}
-
-
-def _reason(exc: Exception) -> str:
-    """Why a repo failed, in words a person can act on."""
-    if isinstance(exc, httpx.HTTPStatusError):
-        try:
-            body = exc.response.json()
-            message = body.get("message") or "no details"
-            # "Validation Failed" on its own says nothing; the errors say what was wrong.
-            errors = [
-                text
-                for e in body.get("errors") or []
-                if (text := e.get("message") if isinstance(e, dict) else str(e))
-            ]
-        except (ValueError, AttributeError, TypeError):
-            message, errors = "no details", []
-        details = f" ({'; '.join(errors)})" if errors else ""
-        return f"GitHub answered {exc.response.status_code}: {message}{details}"[:500]
-    if isinstance(exc, TimeoutError | httpx.TimeoutException):
-        return "GitHub took too long to answer"
-    if isinstance(exc, httpx.HTTPError):
-        return "couldn't reach GitHub"
-    # Ours: raised with a message for people. Anything else is a bug or the database, and its text
-    # can hold SQL or addresses.
-    if type(exc) in (RuntimeError, ValueError, PermissionError, NotImplementedError):
-        return str(exc)[:500]
-    return f"unexpected error ({type(exc).__name__}), see the worker's log"
-
-
-class _RateLimitedError(Exception):
-    """The installation's request budget is nearly gone; ``until`` is when it refills."""
-
-    def __init__(self, until: datetime) -> None:
-        super().__init__("GitHub's rate limit is nearly used up")
-        self.until = until
 
 
 async def require_bulk_edits(session: AsyncSession) -> None:
@@ -129,7 +94,7 @@ async def run_next(redis: ArqRedis, http: httpx.AsyncClient, tokens: TokenCache)
             await campaign_queue.release(session, target)
         raise
     except Exception as exc:  # one repo failing never stops the rest
-        until = exc.until if isinstance(exc, _RateLimitedError) else rate_limited_until(exc)
+        until = rate_limited_until(exc)
         if until is not None:
             await _wait_for_rate_limit(target, until)
         else:
@@ -137,7 +102,7 @@ async def run_next(redis: ArqRedis, http: httpx.AsyncClient, tokens: TokenCache)
                 "campaign %s failed for repo %s", target.campaign_id, target.repo_id, exc_info=True
             )
             failed = TargetStatus.FAILED if preview else TargetStatus.CONFLICT
-            finished = await _record(target, status=failed.value, error=_reason(exc))
+            finished = await _record(target, status=failed.value, error=failure_reason(exc))
     # Outside the try: this repo is done, whatever happens to the alert.
     if finished is not None:
         await alert_done(finished)
@@ -166,13 +131,7 @@ async def _client(http: httpx.AsyncClient, tokens: TokenCache, repo: Repo) -> Gi
     gh = await client_for_installation(
         repo.installation_id, http=http, jwt=app_jwt(), token_cache=tokens
     )
-    budget = gh.rate_budget
-    if (
-        budget.below(get_settings().rate_limit_floor)
-        and budget.reset_at is not None
-        and budget.reset_at > datetime.now(UTC)
-    ):
-        raise _RateLimitedError(budget.reset_at)  # leave the rest for webhooks and sweeps
+    gh.leave_reserve()
     return gh
 
 

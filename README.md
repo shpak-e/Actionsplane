@@ -4,7 +4,7 @@
 
 <br>
 
-**Observe, audit, and fix GitHub Actions across hundreds of repositories — from one self-hosted UI, API, and CLI.**
+**Observe, audit, and fix GitHub Actions across all your repositories — from one self-hosted UI, API, and CLI.**
 Every fix ships as a reviewable pull request.
 
 [![CI](https://github.com/shpak-e/Actionsplane/actions/workflows/ci.yml/badge.svg)](https://github.com/shpak-e/Actionsplane/actions/workflows/ci.yml)
@@ -46,6 +46,8 @@ Existing tools each cover a fragment: scanners find problems in one repo, bots b
 **🔧 Fix** — bulk **campaigns**: pick an operation (e.g. *pin every action to its commit SHA*), preview a per-repo **dry-run diff**, then apply — ActionsPlane opens a branch + PR per repo with comment- and format-preserving YAML edits (`ruamel` round-trip). Apply is double-gated (opt-in flag + operate token), reuses the dry-run-resolved SHAs so the reviewed diff is exactly what lands, and every write is recorded in an append-only audit log. Campaigns run in the background worker, one repo at a time in up to four parallel lanes: you see progress as it happens, can **Stop** or **Retry failed**, and a rate limit or a restart only makes it take longer. Each target then tracks its PR through to merged or closed.
 
 **✅ Verified-closed** — a campaign doesn't just open PRs, it **proves the fix landed**. At create it snapshots the findings it targets; after the PRs merge, re-auditing the repos confirms which are actually resolved — the campaign reports *"resolved 41/47"* with a per-repo breakdown, so you can see fleet posture move, not just PR counts. **Export evidence** downloads a tamper-evident compliance bundle (printable HTML report + machine-readable JSON + SHA-256 manifest) for any campaign.
+
+**🚧 Regression check** — once a campaign's fix is merged and an audit has confirmed it, that type of problem is protected in that repo. ActionsPlane then posts a check, **`ActionsPlane regression check`**, on every open pull request, and warns when one brings the problem back. Problems that were already there don't count. A warning never stops a merge. To stop one, switch the repo to blocking in *Settings → Repositories* **and** require the check in the repo's rules on GitHub, with your ActionsPlane App as its source (required, it also holds new pull requests while ActionsPlane is down). An operator can accept a single regression, with a reason that is saved in Activity. The App needs the `Checks: write` permission and the `pull_request` event. GitHub's merge queue isn't covered yet, so don't require the check on a branch that uses one.
 
 **⏳ Deprecation radar** — GitHub's dated retirements (runner images, action majors) joined against your fleet and sorted by deadline, each with a one-click migration campaign. It sees **through SHA pins** — a pinned commit is resolved back to the tag it is, so the fleets that took the pinning advice aren't the ones under-reported — and reads **transitively** into the actions you consume, catching the `node20` runtime buried inside a composite action your workflows never name.
 
@@ -145,6 +147,7 @@ Feature-complete and hardened in a sandbox; the full install → ingest → audi
 The product now closes the loop it set out to close — find fleet-wide problems, open the PRs, **prove they landed**, and export the evidence:
 
 - **Verified-closed campaigns** — targeted findings are snapshotted at create, so after the PRs merge a re-audit reports *"resolved 41/47"*, not just PR counts.
+- **Regression check** — a check on every pull request that warns, or blocks, when it brings back a type of problem that a campaign already fixed in that repo.
 - **Compliance evidence export** — a tamper-evident bundle per campaign (printable HTML + JSON + SHA-256 manifest).
 - **Advisory watch** — GHSA for the `actions` ecosystem, joined against the actions your fleet uses, alerting the first time a match appears.
 - **RBAC with named tokens** — viewer / operator / admin, minted and revoked from the UI, with every mutation attributed.
@@ -152,7 +155,7 @@ The product now closes the loop it set out to close — find fleet-wide problems
 - **Governance posture** — effective branch protection per repo, plus a direct-push spot check against GitHub's commit→PR association.
 - **Bulk-edit ops** — `pin-shas`, `set-permissions`, `swap-runs-on`, `bump-action-version`, `add-concurrency`, `inject-step`, `sync-template`. All preview-then-apply, all idempotent.
 
-**Next:** consumer graph / blast-radius incident mode (D8), a zizmor `--fix` autofix runner (D1), the fleet-aware regression gate that stops fixed findings creeping back (N5), and OIDC/SSO onto the existing roles. Two items stay blocked on GitHub previews: lockfile (`dependencies:`) coverage and allowed-actions/ruleset posture as IaC drift.
+**Next:** consumer graph / blast-radius incident mode (D8), a zizmor `--fix` autofix runner (D1), and OIDC/SSO onto the existing roles. Two items stay blocked on GitHub previews: lockfile (`dependencies:`) coverage and allowed-actions/ruleset posture as IaC drift.
 
 ## Contributing
 

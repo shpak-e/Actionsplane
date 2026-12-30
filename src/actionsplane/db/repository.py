@@ -71,7 +71,7 @@ def in_watched_repo(repo_id_col):
     return repo_id_col.not_in(select(Repo.id).where(Repo.watched.is_(False)))
 
 
-def _in_chunks(ids: Sequence[int], size: int = _IN_CHUNK) -> Iterator[list[int]]:
+def _in_chunks[T](ids: Sequence[T], size: int = _IN_CHUNK) -> Iterator[list[T]]:
     """Yield ``ids`` in chunks small enough to stay under the DB's bind-parameter ceiling."""
     for i in range(0, len(ids), size):
         yield list(ids[i : i + size])
@@ -452,6 +452,14 @@ async def set_repo_watched(session: AsyncSession, repo_id: int, watched: bool) -
     await session.execute(update(Repo).where(Repo.id == repo_id).values(watched=watched))
 
 
+async def set_block_regressions(session: AsyncSession, repo_id: int, enabled: bool) -> None:
+    await session.execute(update(Repo).where(Repo.id == repo_id).values(block_regressions=enabled))
+
+
+async def set_regression_error(session: AsyncSession, repo_id: int, error: str | None) -> None:
+    await session.execute(update(Repo).where(Repo.id == repo_id).values(regression_error=error))
+
+
 async def list_workflows(session: AsyncSession, *, repo_id: int) -> list[Workflow]:
     stmt = select(Workflow).where(Workflow.repo_id == repo_id)
     return list((await session.scalars(stmt)).all())
@@ -665,6 +673,13 @@ async def resolve_stale_findings(
         )
     )
     rows = (await session.execute(stmt)).mappings().all()
+    fingerprints = [r["fingerprint"] for r in rows]
+    for chunk in _in_chunks(fingerprints):  # the campaigns that set out to fix these did
+        await session.execute(
+            update(CampaignFinding)
+            .where(CampaignFinding.fingerprint.in_(chunk), CampaignFinding.verified_at.is_(None))
+            .values(verified_at=datetime.now(UTC))
+        )
     return [dict(r) for r in rows]
 
 

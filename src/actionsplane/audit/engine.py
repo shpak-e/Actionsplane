@@ -57,12 +57,12 @@ def audit_permissions(wf: Workflow) -> list[Finding]:
     # and workflow modification. id-token:write enables cloud-credential theft via OIDC.
     sensitive_write = ("contents", "id-token", "packages", "actions", "deployments")
 
-    def is_broad(perms: object) -> bool:
+    def broad(perms: object) -> frozenset[str]:
         if perms == "write-all":
-            return True
+            return frozenset("*")
         if isinstance(perms, dict):
-            return any(perms.get(scope) == "write" for scope in sensitive_write)
-        return False
+            return frozenset(s for s in sensitive_write if perms.get(s) == "write")
+        return frozenset()
 
     # Missing-permissions is about the *default* token scope, which is set at the workflow
     # level. A workflow with no top-level block leaves jobs that don't override it on the
@@ -76,23 +76,27 @@ def audit_permissions(wf: Workflow) -> list[Finding]:
                 "default (often write-all). Set least-privilege permissions at the top level.",
             )
         )
-    if is_broad(wf.permissions):
+    if grants := broad(wf.permissions):
         findings.append(
             Finding(
                 FindingType.BROAD_PERMISSIONS,
                 Severity.HIGH,
                 "Workflow-level `permissions` grant `contents: write` (or write-all); "
                 "scope down to what the jobs need.",
+                subject="permissions",
+                grants=grants,
             )
         )
     for jid, job in wf.jobs.items():
-        if is_broad(job.permissions):
+        if grants := broad(job.permissions):
             findings.append(
                 Finding(
                     FindingType.BROAD_PERMISSIONS,
                     Severity.MEDIUM,
                     f"Job `{jid}` grants broad write permissions; scope down.",
                     ref=jid,
+                    subject="permissions",
+                    grants=grants,
                 )
             )
     return findings
@@ -133,6 +137,7 @@ def audit_deprecations(wf: Workflow) -> list[Finding]:
                             Severity.MEDIUM,
                             f"Deprecated workflow command `{token}` used in a run step.",
                             ref=step.id or step.name,
+                            subject=token,
                         )
                     )
     return findings

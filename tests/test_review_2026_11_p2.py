@@ -282,7 +282,7 @@ async def test_a_moving_tag_pins_every_file_and_repo_to_one_sha():
             uses = "      - uses: acme/tool@v1\n      - uses: acme/tool/sub@v1\n"
             return {"text": f"on: push\njobs:\n  j:\n    steps:\n{uses}", "sha": "blob"}
 
-        async def is_immutable_release(self, *a):
+        async def is_immutable_release(self, *a, **kw):
             return False
 
         async def get_commit_sha(self, *a):

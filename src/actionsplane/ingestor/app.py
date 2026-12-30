@@ -50,7 +50,11 @@ _HANDLED_EVENTS = {
     "push",
     "installation",
     "installation_repositories",
+    "pull_request",
 }
+# An App that may write checks gets these for every check on every push. Only a person asking to
+# run one again matters.
+_HANDLED_ACTIONS = {"check_run": "rerequested", "check_suite": "rerequested"}
 
 
 @app.get("/healthz")
@@ -92,13 +96,16 @@ async def webhook(
 
     if x_github_event == "ping":
         return {"status": "pong"}
-    if x_github_event not in _HANDLED_EVENTS:
+    if x_github_event not in _HANDLED_EVENTS and x_github_event not in _HANDLED_ACTIONS:
         return {"status": "ignored", "event": x_github_event}
 
     try:
         payload = json.loads(body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+    wanted = _HANDLED_ACTIONS.get(x_github_event)
+    if wanted and payload.get("action") != wanted:
+        return {"status": "ignored", "event": x_github_event}
 
     # Idempotency + no-lost-events (review 3, N4). GitHub delivers at-least-once. A known
     # redelivery is fast-acked here without re-running side effects.

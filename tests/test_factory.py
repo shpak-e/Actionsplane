@@ -90,3 +90,16 @@ async def test_overlapping_sweeps_do_not_share_a_closeable_client():
         # http_a is now closed (Sweep A finished); Sweep B must still work.
         assert gh_b._cache is gh_a._cache  # they did share the ETag cache...
         await gh_b.get_repo_meta("acme", "infra")  # ...but NOT the transport — no RuntimeError
+
+
+async def test_the_client_knows_what_the_token_may_do():
+    """Without this, a missing permission shows up as a bare 403 instead of an explanation."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        exp = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        body = {"token": "t", "expires_at": exp, "permissions": {"checks": "write"}}
+        return httpx.Response(201, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = await client_for_installation(77, http=http, jwt="j", token_cache={})
+    assert client.permissions == {"checks": "write"}

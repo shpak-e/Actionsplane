@@ -24,6 +24,7 @@ import type {
   OpenApiDoc,
   PipelineGraph,
   RadarReport,
+  RegressionCheck,
   Repo,
   RequireCheckOut,
   Run,
@@ -149,6 +150,11 @@ export const api = {
   allRepos: () => get<Repo[]>("/repos?watched_only=false"),
   addRepo: (body: { owner: string; name: string }) => post<Repo>("/repos", body),
   removeRepo: (id: number) => del<{ status: string; repo_id: number }>(`/repos/${id}`),
+  setRegressionBlocking: (id: number, enabled: boolean) =>
+    post<Repo>(`/repos/${id}/regression-blocking`, { enabled }),
+  regressions: () => get<RegressionCheck[]>("/regressions"),
+  acceptRegression: (checkId: number, body: { fingerprint: string; reason: string }) =>
+    post<RegressionCheck>(`/regressions/${checkId}/accept`, body),
   workflows: (repoId: number) => get<Workflow[]>(`/repos/${repoId}/workflows`),
   runs: (params: { repo_id?: number; workflow_id?: number; branch?: string; status?: string }) => {
     const q = new URLSearchParams();
