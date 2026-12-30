@@ -12,12 +12,18 @@ runner group. A file we reject isn't audited at all.
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated
 
 from pydantic import BaseModel, BeforeValidator, Field
 
-# YAML reads `name: 3.12` or `run: true` as a number or a boolean; GitHub takes them as text.
-Text = Annotated[str, BeforeValidator(lambda v: v if v is None else str(v))]
+
+def _as_text(value: object) -> object:
+    """YAML reads `name: 3.12` or `run: true` as a number or a boolean. GitHub reads text."""
+    return str(value) if isinstance(value, int | float | date) else value
+
+
+Text = Annotated[str, BeforeValidator(_as_text)]
 
 
 class Step(BaseModel):

@@ -101,3 +101,16 @@ def test_a_document_that_unfolds_into_a_huge_one_is_refused():
 def test_ordinary_aliases_still_work():
     wf = parse_workflow("jobs:\n  a: &a\n    steps:\n      - uses: x/y@v1\n  b: *a\n", "ci.yml")
     assert wf.all_uses() == ["x/y@v1", "x/y@v1"]
+
+
+@pytest.mark.parametrize("use", ["name: [{0}]", "jobs: {{a: {{steps: [{0}]}}}}"])
+def test_a_long_text_repeated_by_aliases_is_refused(use):
+    """Few values, but gigabytes of text once they are written out."""
+    text = f"x: &s {{uses: '{'y' * 100_000}'}}\n" + use.format(",".join(["*s"] * 1000))
+    with pytest.raises(ValueError, match="aliases"):
+        parse_workflow(text, "ci.yml")
+
+
+def test_a_list_is_no_name():
+    with pytest.raises(ValueError):
+        parse_workflow("name: [a, b]\njobs: {}\n", "ci.yml")

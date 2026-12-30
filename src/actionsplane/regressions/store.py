@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import ColumnElement, and_, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,9 +30,11 @@ from actionsplane.db.models import (
 )
 from actionsplane.models.enums import TargetStatus
 
-# How long one check may take, and when a worker that holds one is assumed dead.
+# How long one check may take, how long to report a failure on the PR, and when a worker that holds
+# a check is assumed dead.
 CHECK_TIMEOUT = 240  # seconds
-CLAIM_TTL = CHECK_TIMEOUT + 60
+REPORT_TIMEOUT = 30
+CLAIM_TTL = CHECK_TIMEOUT + REPORT_TIMEOUT + 30
 
 _FIRST_RETRY = 15  # seconds, doubled after every failure in a row
 _MAX_RETRY = 3600
@@ -102,15 +104,24 @@ async def request_after_push(
     session: AsyncSession, repo_id: int, branch: str
 ) -> list[RegressionCheck]:
     """The workflows on ``branch`` changed: ask again for the PRs into it whose answer depends on
-    that. A problem that is on the base branch too is never the PR's."""
+    that. A problem that is on the base branch too is never the PR's.
+
+    A check that is due may be running, and have looked at the branch already. What its row says is
+    from the time before, so that one is always asked for again.
+    """
     stmt = select(RegressionCheck).where(
         RegressionCheck.repo_id == repo_id,
         RegressionCheck.open.is_(True),
-        RegressionCheck.base_ref == branch,
+        or_(
+            RegressionCheck.base_ref == branch,
+            RegressionCheck.requests > RegressionCheck.handled,
+        ),
     )
     checks = (await session.scalars(stmt.order_by(RegressionCheck.pr_number))).all()
     return [
-        await request(session, repo_id, c.pr_number) for c in checks if c.excused or c.regressions
+        await request(session, repo_id, c.pr_number)
+        for c in checks
+        if c.excused or c.regressions or c.requests > c.handled
     ]
 
 
@@ -156,8 +167,32 @@ async def close(session: AsyncSession, repo_id: int, pr_number: int) -> None:
     await session.execute(
         update(RegressionCheck)
         .where(RegressionCheck.repo_id == repo_id, RegressionCheck.pr_number == pr_number)
-        .values(open=False)
+        .values(open=False, left_sha=RegressionCheck.head_sha)
     )
+
+
+async def list_left(session: AsyncSession, *, limit: int) -> list[RegressionCheck]:
+    """Checks of PRs that left a commit where another PR may still show their regressions."""
+    stmt = select(RegressionCheck).where(RegressionCheck.left_sha.is_not(None))
+    return list((await session.scalars(stmt.order_by(RegressionCheck.id).limit(limit))).all())
+
+
+async def free_left(session: AsyncSession, repo_id: int, pr_number: int) -> list[RegressionCheck]:
+    """Ask again for the PRs on the commit that this one left, if it left one. Commits.
+
+    In two steps, because of the order of requests; a crash in between only repeats the first.
+    """
+    this = and_(RegressionCheck.repo_id == repo_id, RegressionCheck.pr_number == pr_number)
+    left = await session.scalar(select(RegressionCheck.left_sha).where(this))
+    if left is None:
+        return []
+    others = await request_on_commit(session, repo_id, left, but=pr_number)
+    await session.commit()
+    await session.execute(
+        update(RegressionCheck).where(this, RegressionCheck.left_sha == left).values(left_sha=None)
+    )
+    await session.commit()
+    return others
 
 
 def _due(now: datetime) -> ColumnElement[bool]:
@@ -211,10 +246,16 @@ async def is_open(session: AsyncSession, check: RegressionCheck) -> bool:
     return bool(await session.scalar(stmt))
 
 
-async def record(session: AsyncSession, claimed: RegressionCheck, **values) -> None:
-    """Save something about a check that isn't finished. The caller commits."""
+async def record_post(
+    session: AsyncSession, claimed: RegressionCheck, *, head_sha: str, **values
+) -> None:
+    """Save what was posted on a commit, and which one that leaves behind. The caller commits."""
+    moved = and_(RegressionCheck.head_sha.is_not(None), RegressionCheck.head_sha != head_sha)
+    left = case((moved, RegressionCheck.head_sha), else_=RegressionCheck.left_sha)
     await session.execute(
-        update(RegressionCheck).where(RegressionCheck.id == claimed.id).values(**values)
+        update(RegressionCheck)
+        .where(RegressionCheck.id == claimed.id)
+        .values(left_sha=left, head_sha=head_sha, **values)
     )
 
 

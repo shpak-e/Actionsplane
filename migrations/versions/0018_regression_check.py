@@ -55,6 +55,7 @@ def upgrade() -> None:
         sa.Column("url", sa.String(512), nullable=True),
         sa.Column("base_ref", sa.String(255), nullable=True),
         sa.Column("head_sha", sa.String(64), nullable=True),
+        sa.Column("left_sha", sa.String(64), nullable=True),
         sa.Column("check_run_id", sa.BigInteger(), nullable=True),
         sa.Column("conclusion", sa.String(16), nullable=True),
         sa.Column("blocking", sa.Boolean(), nullable=True),

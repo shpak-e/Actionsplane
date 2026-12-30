@@ -18,8 +18,10 @@ from ruamel.yaml.nodes import CollectionNode, MappingNode, Node
 
 from actionsplane.models.workflow import Job, Step, Workflow
 
-# A few lines of YAML aliases can stand for millions of values. Real workflows have a few thousand.
+# A few lines of YAML aliases can stand for millions of values, or gigabytes of text. Real workflows
+# have a few thousand values.
 _MAX_NODES = 100_000
+_MAX_CHARS = 4_000_000
 
 
 def _load(text: str) -> Any:
@@ -34,16 +36,18 @@ def _load(text: str) -> Any:
 def _check_unfolded_size(root: Node) -> None:
     """Refuse a document that gets too big once every alias is written out. Building the model
     writes them out, and so does YAML's own ``<<`` merge."""
-    todo, count = [root], 1
+    todo, count, chars = [root], 1, 0
     while todo:
         node = todo.pop()
-        if not isinstance(node, CollectionNode):
-            continue
-        parts = node.value
-        if isinstance(node, MappingNode):
-            parts = [part for pair in parts for part in pair]
-        count += len(parts)
-        if count > _MAX_NODES:
+        if isinstance(node, CollectionNode):
+            parts = node.value
+            if isinstance(node, MappingNode):
+                parts = [part for pair in parts for part in pair]
+            count += len(parts)
+        else:
+            parts = []
+            chars += len(node.value)
+        if count > _MAX_NODES or chars > _MAX_CHARS:
             raise ValueError("workflow is too big once its aliases are written out")
         todo += parts
 

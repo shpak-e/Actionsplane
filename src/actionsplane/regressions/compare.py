@@ -59,11 +59,14 @@ def introduced(
         return new.path == old.path or (new.path in added and old.path in removed)
 
     def accounts_for(old: Located, new: Located) -> bool:
-        # A tag swapped for a branch is a worse problem, not the old one.
+        # A tag swapped for a branch is a worse problem, not the old one, and so is a job that may
+        # write to more than before.
         no_worse = _RANK[new.finding.severity] <= _RANK[old.finding.severity]
-        return no_worse and same_place(new, old)
+        had = old.finding.grants
+        no_more = "*" in had or new.finding.grants <= had
+        return no_worse and no_more and same_place(new, old)
 
-    # Broad permissions for a whole workflow covered each of its jobs, so giving them to some jobs
+    # What a whole workflow may write to, each of its jobs may too. So giving that to some jobs
     # instead is an improvement.
     wide = [old for old in known if _is_broad(old) and old.finding.ref is None]
     left = [

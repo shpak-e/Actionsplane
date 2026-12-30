@@ -258,6 +258,8 @@ class RegressionCheck(Base):
     url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     base_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
     head_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The commit it was at before (or when it closed), until other PRs there are asked for again.
+    left_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     check_run_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     conclusion: Mapped[str | None] = mapped_column(String(16), nullable=True)
     blocking: Mapped[bool | None] = mapped_column(nullable=True)

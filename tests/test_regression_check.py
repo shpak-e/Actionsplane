@@ -927,6 +927,47 @@ async def test_closing_or_moving_one_of_two_prs_on_a_commit_frees_the_other(bloc
     assert github.check(2)["conclusion"] == "success"
 
 
+@pytest.fixture
+async def twins(blocked) -> Lab:
+    """PR 1 brings problems back; PR 2 is fine, from another branch on the same commit."""
+    github = blocked.github
+    github.commit("release", {CI: wf("actions/checkout@v5", "aws/deploy@v1")})
+    github.pulls[2] = {"head": "twin", "base": "release", "state": "open", "title": "Backport"}
+    github.branches["twin"] = github.branches["bump"]
+    await blocked.pull_event(2)
+    assert github.check(2)["conclusion"] == "failure"
+    return blocked
+
+
+async def test_a_pr_that_moves_on_while_github_fails_still_frees_the_other(twins):
+    twins.github.commit("bump", {"README.md": "x"})
+    twins.github.failures["GET /compare/"] = [httpx.Response(502) for _ in range(3)]
+    await twins.pull_event(1, "synchronize")
+    for _ in range(4):
+        await twins.time_passes()
+    assert twins.github.check(1)["output"]["title"] == "2 fixed problems come back"
+    assert twins.github.check(2)["conclusion"] == "success"
+
+
+@pytest.mark.parametrize("event", ["moves", "closes"])
+async def test_a_worker_that_dies_after_posting_still_frees_the_other(twins, monkeypatch, event):
+    real = store.finish
+
+    async def die(*a, **kw):
+        monkeypatch.setattr(store, "finish", real)
+        raise RuntimeError("the database went away")
+
+    monkeypatch.setattr(store, "finish", die)
+    if event == "moves":
+        twins.github.commit("bump", {"README.md": "x"})
+    else:
+        twins.github.pulls[1]["state"] = "closed"
+    await twins.pull_event(1, "synchronize")
+    for _ in range(3):
+        await twins.time_passes()
+    assert twins.github.check(2)["conclusion"] == "success"
+
+
 async def test_a_pr_that_closes_during_its_check_does_not_hold_the_other_back(blocked):
     github = blocked.github
     github.commit("release", {CI: wf("actions/checkout@v5", "aws/deploy@v1")})
@@ -1157,6 +1198,21 @@ async def test_a_problem_the_base_branch_gets_rid_of_counts_again(fixed):
     assert fixed.github.check(number)["conclusion"] == "neutral"
 
 
+async def test_a_push_to_the_base_branch_during_a_check_is_noticed(fixed):
+    number = fixed.github.open_pull("same", {CI: wf("actions/checkout@v5")})
+    fixed.github.commit("main", {CI: wf("actions/checkout@v5")})
+
+    async def fix_main(method: str, path: str) -> None:
+        if method == "POST":
+            fixed.github.on_request = None
+            fixed.github.commit("main", {CI: wf(PINNED)})
+            await fixed.push_event()
+
+    fixed.github.on_request = fix_main
+    await fixed.pull_event(number)
+    assert fixed.github.check(number)["conclusion"] == "neutral"
+
+
 async def test_merging_main_into_an_old_branch_keeps_what_it_brings_back(fixed):
     number = fixed.github.open_pull("bump", {CI: wf("actions/checkout@v5")})
     tip = fixed.github.commit("main", {"README.md": "x"})
@@ -1207,6 +1263,18 @@ async def test_scoping_permissions_down_is_no_regression(lab):
     before = {CI: wf(PINNED, permissions="write-all"), DEPLOY: _jobs("write-all", a=None, b=None)}
     await lab.campaign_fixes(before, {CI: wf(PINNED)}, types=("broad_permissions",))
     assert await _conclusion(lab, {DEPLOY: _jobs("read-all", a=WRITE, b=WRITE)}) == "success"
+
+
+async def test_permissions_that_grow_count(lab):
+    oidc, both = "{id-token: write}", "{id-token: write, contents: write}"
+    old = _jobs(oidc, a=None)
+    before = {CI: wf(PINNED, permissions="write-all"), DEPLOY: old}
+    await lab.campaign_fixes(before, {CI: wf(PINNED)}, types=("broad_permissions",))
+    assert await _conclusion(lab, {DEPLOY: _jobs(oidc, a=None, b=oidc)}) == "success"
+    assert await _conclusion(lab, {DEPLOY: _jobs(oidc, a=None, b=WRITE)}) == "neutral"
+    assert await _conclusion(lab, {DEPLOY: _jobs(oidc, a="write-all")}) == "neutral"
+    assert await _conclusion(lab, {DEPLOY: _jobs(both, a=None)}) == "neutral"
+    assert await _conclusion(lab, {DEPLOY: _jobs("read-all", a=WRITE)}) == "neutral"
 
 
 async def test_missing_permissions_that_come_back_count(lab):
@@ -1274,6 +1342,16 @@ async def test_a_file_with_endless_problems_is_not_compared(fixed):
     number = fixed.github.open_pull("endless", {CI: wf(*[f"a/b{i}@main" for i in range(501)])})
     await fixed.pull_event(number)
     assert "it has too many problems" in fixed.github.check(number)["output"]["summary"]
+
+
+async def test_many_tags_do_not_hide_a_regression(fixed, monkeypatch):
+    monkeypatch.setattr(service, "MAX_LOOKUPS", 3)
+    fixed.github.immutable.add("actions/checkout@v9")
+    padding = {DEPLOY: wf(*[f"a/b{i}@v1" for i in range(5)])}
+    number = fixed.github.open_pull("many", {CI: wf("actions/checkout@v5"), **padding})
+    fixed.github.commit("main", {CI: wf("actions/checkout@v9")})
+    await fixed.pull_event(number)
+    assert "actions/checkout@v5" in fixed.github.check(number)["output"]["summary"]
 
 
 async def test_the_check_text_fits_what_github_takes(fixed):
@@ -1363,6 +1441,27 @@ async def test_a_check_that_keeps_failing_says_so_on_the_pr(blocked):
     await blocked.time_passes()
     check = blocked.github.check(number)
     assert check["output"]["title"] == "1 fixed problem comes back"
+
+
+async def test_saying_so_never_replaces_a_newer_answer(blocked):
+    """A push arrives while the third failure is being reported."""
+    number = blocked.github.open_pull("next", {CI: wf(PINNED, extra="      - run: x\n")})
+    blocked.github.failures["GET /compare/"] = [httpx.Response(502) for _ in range(3)]
+    await blocked.pull_event(number)
+    await blocked.time_passes()
+    posting = False
+
+    async def push_meanwhile(method: str, path: str) -> None:
+        nonlocal posting
+        if method == "POST" and path.endswith("/check-runs") and not posting:
+            posting = True
+            await blocked.pull_event(number, "synchronize")
+
+    blocked.github.on_request = push_meanwhile
+    await blocked.time_passes()
+    assert posting
+    await blocked.time_passes()
+    assert blocked.github.check(number)["conclusion"] == "success"
 
 
 async def test_an_earlier_answer_is_not_replaced_by_a_failure(blocked):

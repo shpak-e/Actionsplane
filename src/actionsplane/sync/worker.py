@@ -297,9 +297,8 @@ async def _note_pull_request(
         number, action = payload["pull_request"]["number"], payload.get("action")
         if action == "closed":
             await regression_store.close(session, repo.id, number)
-            await session.commit()  # on its own: see the order of requests in the store
-            sha = payload["pull_request"]["head"]["sha"]
-            return await regression_store.request_on_commit(session, repo.id, sha)
+            await session.commit()
+            return await regression_store.free_left(session, repo.id, number)
         moved = action == "edited" and "base" in (payload.get("changes") or {})
         if moved or action in _CHECKED_ACTIONS:
             return [await regression_store.request(session, repo.id, number)]
@@ -325,6 +324,8 @@ async def regression_pump(ctx: dict) -> int:
     """Every minute: start the checks that are due and not running (a retry, a lost job, a worker
     that died, one that had to wait its turn). Returns how many."""
     async with get_sessionmaker()() as session:
+        for check in await regression_store.list_left(session, limit=CHECKS_AT_ONCE):
+            await regression_store.free_left(session, check.repo_id, check.pr_number)
         due = await regression_store.list_due(session, limit=CHECKS_AT_ONCE)
     await _start_checks(ctx, due)
     return len(due)

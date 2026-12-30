@@ -97,22 +97,20 @@ async def run(check_id: int, http: httpx.AsyncClient, tokens: TokenCache) -> Non
                     await store.finish(session, claimed, **result)
         except Exception as exc:
             log.warning("regression check %s failed", check_id, exc_info=True)
+            if claimed.attempts + 1 >= _SAY_SO_AFTER:
+                # While the check is still ours, so that it can't replace a newer answer.
+                try:
+                    async with asyncio.timeout(store.REPORT_TIMEOUT):
+                        await _say_unchecked(claimed, http, tokens)
+                except Exception:  # GitHub is probably down; the next failure tries again
+                    log.warning("couldn't report check %s as failing", check_id, exc_info=True)
             async with get_sessionmaker()() as session:
                 await store.postpone(
                     session, claimed, error=failure_reason(exc), until=rate_limited_until(exc)
                 )
-            if claimed.attempts + 1 >= _SAY_SO_AFTER:
-                try:
-                    async with asyncio.timeout(store.CHECK_TIMEOUT):
-                        await _say_unchecked(claimed, http, tokens)
-                except Exception:  # GitHub is probably down; the next failure tries again
-                    log.warning("couldn't report check %s as failing", check_id, exc_info=True)
             return
-        left = claimed.head_sha
-        if left and (result.get("open") is False or result.get("head_sha", left) != left):
-            async with get_sessionmaker()() as session:  # the pump starts these
-                await store.request_on_commit(session, claimed.repo_id, left, but=claimed.pr_number)
-                await session.commit()
+        async with get_sessionmaker()() as session:  # the pump starts these
+            await store.free_left(session, claimed.repo_id, claimed.pr_number)
 
 
 async def _check(claimed: RegressionCheck, http: httpx.AsyncClient, tokens: TokenCache) -> dict:
@@ -128,7 +126,7 @@ async def _check(claimed: RegressionCheck, http: httpx.AsyncClient, tokens: Toke
     gh.leave_reserve()
     pull = await gh.get_pull_request(repo.owner, repo.name, claimed.pr_number)
     if pull["state"] != "open":
-        return {"open": False}
+        return {"open": False, "left_sha": claimed.head_sha}
 
     found, excused = [], False
     if protected:
@@ -140,7 +138,6 @@ async def _check(claimed: RegressionCheck, http: httpx.AsyncClient, tokens: Toke
         "title": pull.get("title"),
         "url": pull.get("html_url"),
         "base_ref": pull["base"]["ref"],
-        "head_sha": head_sha,
         "blocking": repo.block_regressions,
         "protected": protected,
         "excused": excused,
@@ -202,7 +199,7 @@ async def _post(
                 repo.owner, repo.name, head_sha=head_sha, status="completed", **fields
             )
         # Saved before anyone else may look at this commit.
-        await store.record(
+        await store.record_post(
             session,
             claimed,
             head_sha=head_sha,
@@ -268,8 +265,9 @@ async def _regressions(
 def _row(repo: Repo, found: Located) -> dict:
     finding = found.finding
     kind, ref = finding.finding_type.value, _storable(finding.ref)
-    # Steps without a name share a ``ref``; what they run tells them apart.
-    about = "\n".join(filter(None, (ref, finding.subject)))
+    # Steps without a name share a ``ref``; what they run tells them apart. And accepting a job's
+    # permissions doesn't cover wider ones.
+    about = "\n".join(filter(None, (ref, finding.subject, *sorted(finding.grants))))
     return {
         "fingerprint": fingerprint(repo.id, found.path, kind, about),
         "finding_type": kind,
@@ -336,13 +334,14 @@ def _audit(text: str, path: str, types: set[str]) -> list[Finding]:
 class _Tags:
     """Which tags can't move (immutable releases), so that using them is no problem at all.
 
-    Only tags that make a difference are looked up, and at most ``MAX_LOOKUPS`` of them. The rest
-    count as tags that can move, which is what almost all are.
+    Only tags that make a difference are looked up, and a PR can't add more than ``MAX_LOOKUPS`` of
+    them. The rest count as tags that can move, which is what almost all are.
     """
 
     def __init__(self, gh: GitHubClient) -> None:
         self._gh = gh
         self._known: dict[str, bool] = {}
+        self._left = MAX_LOOKUPS
 
     async def settle(
         self, new: list[Located], old: list[Located]
@@ -353,10 +352,15 @@ class _Tags:
         came = {ref for _, ref in now - was}
         actions = {classify(ref).action for ref in came}
         went = {ref for _, ref in was - now if classify(ref).action in actions}
-        # The old ones first: they come from the base branch, so a PR can't use up their share.
-        ask = [ref for ref in (*sorted(went), *sorted(came - went)) if ref not in self._known]
-        ask = [ref for ref in ask if classify(ref).pin_state is PinState.TAG_PINNED]
-        ask = ask[: MAX_LOOKUPS - len(self._known)]
+
+        def unknown(refs: set[str]) -> list[str]:
+            tags = {ref for ref in refs if classify(ref).pin_state is PinState.TAG_PINNED}
+            return sorted(tags - self._known.keys())[:MAX_LOOKUPS]
+
+        # The old ones come from the base branch and don't count, so a PR can't use up their share.
+        added = unknown(came - went)[: self._left]
+        self._left -= len(added)
+        ask = [*unknown(went), *added]
         safe = await resolve_immutable_refs(self._gh, ask, strict=True)
         for ref in ask:
             self._known[ref] = classify(ref, immutable_refs=safe).pin_state is PinState.IMMUTABLE
