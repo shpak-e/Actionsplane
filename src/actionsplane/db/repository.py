@@ -456,6 +456,10 @@ async def set_block_regressions(session: AsyncSession, repo_id: int, enabled: bo
     await session.execute(update(Repo).where(Repo.id == repo_id).values(block_regressions=enabled))
 
 
+async def set_regression_error(session: AsyncSession, repo_id: int, error: str | None) -> None:
+    await session.execute(update(Repo).where(Repo.id == repo_id).values(regression_error=error))
+
+
 async def list_workflows(session: AsyncSession, *, repo_id: int) -> list[Workflow]:
     stmt = select(Workflow).where(Workflow.repo_id == repo_id)
     return list((await session.scalars(stmt)).all())

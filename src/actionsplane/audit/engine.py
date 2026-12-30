@@ -83,6 +83,7 @@ def audit_permissions(wf: Workflow) -> list[Finding]:
                 Severity.HIGH,
                 "Workflow-level `permissions` grant `contents: write` (or write-all); "
                 "scope down to what the jobs need.",
+                subject="permissions",
             )
         )
     for jid, job in wf.jobs.items():
@@ -93,6 +94,7 @@ def audit_permissions(wf: Workflow) -> list[Finding]:
                     Severity.MEDIUM,
                     f"Job `{jid}` grants broad write permissions; scope down.",
                     ref=jid,
+                    subject="permissions",
                 )
             )
     return findings
@@ -133,6 +135,7 @@ def audit_deprecations(wf: Workflow) -> list[Finding]:
                             Severity.MEDIUM,
                             f"Deprecated workflow command `{token}` used in a run step.",
                             ref=step.id or step.name,
+                            subject=token,
                         )
                     )
     return findings

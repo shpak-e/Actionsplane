@@ -54,14 +54,6 @@ def _load_resolved(campaign: Campaign) -> _Resolved:
     return {(o, r, ref): sha for o, r, ref, sha in rows}
 
 
-class _RateLimitedError(Exception):
-    """The installation's request budget is nearly gone; ``until`` is when it refills."""
-
-    def __init__(self, until: datetime) -> None:
-        super().__init__("GitHub's rate limit is nearly used up")
-        self.until = until
-
-
 async def require_bulk_edits(session: AsyncSession) -> None:
     """Fail closed: opening PRs needs the bulk-edits opt-in AND a token-protected API, so
     fleet-wide writes can't be triggered on an unauthenticated install."""
@@ -102,7 +94,7 @@ async def run_next(redis: ArqRedis, http: httpx.AsyncClient, tokens: TokenCache)
             await campaign_queue.release(session, target)
         raise
     except Exception as exc:  # one repo failing never stops the rest
-        until = exc.until if isinstance(exc, _RateLimitedError) else rate_limited_until(exc)
+        until = rate_limited_until(exc)
         if until is not None:
             await _wait_for_rate_limit(target, until)
         else:
@@ -139,13 +131,7 @@ async def _client(http: httpx.AsyncClient, tokens: TokenCache, repo: Repo) -> Gi
     gh = await client_for_installation(
         repo.installation_id, http=http, jwt=app_jwt(), token_cache=tokens
     )
-    budget = gh.rate_budget
-    if (
-        budget.below(get_settings().rate_limit_floor)
-        and budget.reset_at is not None
-        and budget.reset_at > datetime.now(UTC)
-    ):
-        raise _RateLimitedError(budget.reset_at)  # leave the rest for webhooks and sweeps
+    gh.leave_reserve()
     return gh
 
 

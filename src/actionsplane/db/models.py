@@ -50,6 +50,8 @@ class Repo(Base):
     archived: Mapped[bool] = mapped_column(Boolean, default=False)
     # The regression check fails instead of warning. Only an operator changes it.
     block_regressions: Mapped[bool] = mapped_column(default=False, server_default=false())
+    # Why the last sweep couldn't check this repo's pull requests.
+    regression_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     installation: Mapped[Installation] = relationship(back_populates="repos")
 
@@ -261,6 +263,8 @@ class RegressionCheck(Base):
     blocking: Mapped[bool | None] = mapped_column(nullable=True)
     protected: Mapped[list | None] = mapped_column(JSONB, nullable=True)  # finding types
     regressions: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # Something was left out because the base branch has the same problem at the moment.
+    excused: Mapped[bool] = mapped_column(default=False, server_default=false())
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 

@@ -13,6 +13,7 @@ import logging
 import os
 import socket
 import time
+from collections import defaultdict
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
@@ -21,7 +22,6 @@ import httpx
 from arq import Retry, cron
 from arq.connections import RedisSettings
 from arq.worker import func
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from actionsplane.audit.advisory_watch import advisory_rows, poll_advisories
@@ -45,6 +45,7 @@ from actionsplane.db.repository import (
     prune_job_payloads,
     prune_run_payloads,
     record_write_audit,
+    set_regression_error,
     set_target_status,
     update_binding_drift,
     upsert_advisories,
@@ -59,7 +60,7 @@ from actionsplane.drift import autobind_paths, compute_drift
 from actionsplane.events import publish
 from actionsplane.executor import campaign_queue, campaigns
 from actionsplane.executor.service import pull_request_status
-from actionsplane.github.client import GitHubClient
+from actionsplane.github.client import GitHubClient, failure_reason, rate_limited_until
 from actionsplane.github.factory import TokenCache, app_jwt, client_for_installation
 from actionsplane.ingestor import events
 from actionsplane.models.enums import DriftSeverity
@@ -68,7 +69,7 @@ from actionsplane.observability import continue_trace, setup_tracing
 from actionsplane.regressions import service as regressions
 from actionsplane.regressions import store as regression_store
 from actionsplane.sync.concurrency import bounded_gather
-from actionsplane.sync.queue import queue_regression_checks, wake_campaign_lanes
+from actionsplane.sync.queue import CHECKS_AT_ONCE, queue_regression_checks, wake_campaign_lanes
 
 log = logging.getLogger(__name__)
 
@@ -258,6 +259,10 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
         elif event == "push" and events.touches_workflows(payload):
             repo_id = payload["repository"]["id"]
             await ctx["redis"].enqueue_job("audit_repo_task", repo_id)
+            branch = str(payload.get("ref", "")).removeprefix("refs/heads/")
+            repo_row = await get_repo(session, repo_id)
+            if repo_row is not None and repo_row.watched:
+                checks = await regression_store.request_after_push(session, repo_id, branch)
         await session.commit()
     # Live ticks go out only once the write is durable, and a Redis publish error must not undo
     # it — the old order published before the commit, so a pub/sub hiccup rolled the run back.
@@ -273,8 +278,8 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
     return event
 
 
-# What changes the answer of a regression check. "edited" covers a new base branch.
-_CHECKED_ACTIONS = frozenset({"opened", "reopened", "synchronize", "edited"})
+# What changes the answer of a regression check, besides a new base branch.
+_CHECKED_ACTIONS = frozenset({"opened", "reopened", "synchronize"})
 
 
 async def _note_pull_request(
@@ -292,16 +297,15 @@ async def _note_pull_request(
         number, action = payload["pull_request"]["number"], payload.get("action")
         if action == "closed":
             await regression_store.close(session, repo.id, number)
-        elif action in _CHECKED_ACTIONS:
+            await session.commit()  # on its own: see the order of requests in the store
+            sha = payload["pull_request"]["head"]["sha"]
+            return await regression_store.request_on_commit(session, repo.id, sha)
+        moved = action == "edited" and "base" in (payload.get("changes") or {})
+        if moved or action in _CHECKED_ACTIONS:
             return [await regression_store.request(session, repo.id, number)]
         return []
     # Someone pressed "Re-run" on GitHub. A PR from a fork isn't named there, so go by the commit.
-    head_sha = payload[event]["head_sha"]
-    stmt = select(RegressionCheck.pr_number).where(
-        RegressionCheck.repo_id == repo.id, RegressionCheck.head_sha == head_sha
-    )
-    numbers = (await session.scalars(stmt)).all()
-    return [await regression_store.request(session, repo.id, n) for n in numbers]
+    return await regression_store.request_on_commit(session, repo.id, payload[event]["head_sha"])
 
 
 async def _start_checks(ctx: dict, checks: list[RegressionCheck]) -> None:
@@ -319,9 +323,9 @@ async def regression_check(ctx: dict, check_id: int) -> None:
 
 async def regression_pump(ctx: dict) -> int:
     """Every minute: start the checks that are due and not running (a retry, a lost job, a worker
-    that died). Returns how many."""
+    that died, one that had to wait its turn). Returns how many."""
     async with get_sessionmaker()() as session:
-        due = await regression_store.list_due(session)
+        due = await regression_store.list_due(session, limit=CHECKS_AT_ONCE)
     await _start_checks(ctx, due)
     return len(due)
 
@@ -329,6 +333,8 @@ async def regression_pump(ctx: dict) -> int:
 async def reconcile_regressions(ctx: dict) -> int:
     """Every 5 minutes: find open PRs whose check is missing or out of date, because a webhook got
     lost or because what it depends on changed (a campaign finished, a setting). Returns how many.
+
+    What keeps a whole repo from being checked is saved on the repo, for people to see.
     """
     settings = get_settings()
     if not settings.github_app_id or not settings.github_app_private_key_path:
@@ -339,23 +345,37 @@ async def reconcile_regressions(ctx: dict) -> int:
         if not held:
             return 0
         sessionmaker = get_sessionmaker()
-        gate = RateGate(settings.rate_limit_floor)
+        # Each installation has its own limit.
+        gates: dict[int, RateGate] = defaultdict(lambda: RateGate(settings.rate_limit_floor))
         async with sessionmaker() as session:
-            repos = await list_repos(session, watched_only=True)
+            repos = [r for r in await list_repos(session, watched_only=True) if not r.archived]
             protected = await regression_store.protected_types(session, [r.id for r in repos])
 
         async def one(repo, http, tokens: TokenCache) -> list[RegressionCheck]:
+            gate = gates[repo.installation_id]
             if gate.tripped:
                 return []
-            gh = await regressions.client(repo, http, tokens)
-            if not regressions.can_post(gh):
-                return []
-            pulls = await gh.list_open_pulls(repo.owner, repo.name)
-            gate.note(gh)
+            pulls, error = [], None
+            try:
+                gh = await regressions.client(repo, http, tokens)
+                if regressions.can_post(gh):
+                    pulls = await gh.list_open_pulls(repo.owner, repo.name)
+                else:
+                    error = regressions.NO_PERMISSION
+                gate.note(gh)
+            except Exception as exc:
+                log.warning("can't check PRs of %s/%s", repo.owner, repo.name, exc_info=True)
+                if rate_limited_until(exc):  # it passes, and says nothing about this repo
+                    return []
+                error = failure_reason(exc)
+            stale = []
             async with sessionmaker() as session:
-                stale = await regression_store.request_stale(
-                    session, repo, pulls, protected[repo.id]
-                )
+                if error != repo.regression_error:
+                    await set_regression_error(session, repo.id, error)
+                if error is None:
+                    stale = await regression_store.request_stale(
+                        session, repo, pulls, protected[repo.id]
+                    )
                 await session.commit()
             return stale
 

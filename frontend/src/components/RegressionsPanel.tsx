@@ -12,8 +12,9 @@ const TITLE = "Pull requests that bring back a fixed problem";
 
 /** What the check says right now, in one word. */
 function state(check: RegressionCheck): { label: string; tone: string } {
-  if (check.updating) return { label: "Updating…", tone: "neutral" };
+  // A check that failed is due again too, but it may take a while.
   if (check.error) return { label: "Not checked", tone: "running" };
+  if (check.updating) return { label: "Updating…", tone: "neutral" };
   if (check.conclusion === "failure") return { label: "Blocked", tone: "fail" };
   if (check.conclusion === "neutral") return { label: "Warning", tone: "running" };
   return { label: "Accepted", tone: "ok" };
@@ -29,7 +30,7 @@ export function RegressionsPanel({ repoId }: { repoId: number | null }) {
     queryKey: ["regressions"],
     queryFn: api.regressions,
     // The worker posts the new answer on GitHub within seconds of a change.
-    refetchInterval: (q) => (q.state.data?.some((c) => c.updating) ? 3_000 : 60_000),
+    refetchInterval: (q) => (q.state.data?.some((c) => c.updating && !c.error) ? 3_000 : 60_000),
   });
 
   const accept = useMutation({
@@ -68,7 +69,7 @@ export function RegressionsPanel({ repoId }: { repoId: number | null }) {
                 <span>{name}</span>
               )}
             </div>
-            {check.error && <p className="regression-error">{check.error}</p>}
+            {check.error && <p className="regression-error">{check.error}{/[.!?]$/.test(check.error) ? "" : "."} ActionsPlane keeps trying.</p>}
             <ul>
               {check.regressions.map((row) => (
                 <li key={row.fingerprint}>

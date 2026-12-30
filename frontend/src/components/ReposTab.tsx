@@ -177,6 +177,9 @@ export function ReposTab() {
                             {r.block_regressions ? "Only warn" : "Block instead"}
                           </button>
                         )}
+                        {r.regression_error && (
+                          <div className="regression-error">Not working: {r.regression_error}</div>
+                        )}
                       </>
                     )}
                   </td>
@@ -251,9 +254,15 @@ export function ReposTab() {
           <p>
             To stop the merge, GitHub must also require the check. In the{" "}
             <ExternalLink href={rulesUrl(blocking)}>repository's rules</ExternalLink>, require{" "}
-            <strong>ActionsPlane regression check</strong>. New pull requests then can't be merged
+            <strong>ActionsPlane regression check</strong> and choose your ActionsPlane GitHub App as
+            its source, so that nothing else can pass for it. New pull requests then can't be merged
             while ActionsPlane is down.
           </p>
+          {blocking.regression_error && (
+            <p>
+              <strong>The check isn't working here right now:</strong> {blocking.regression_error}
+            </p>
+          )}
         </ConfirmDialog>
       )}
     </section>

@@ -23,6 +23,9 @@ class Finding:
     # ``as_row`` time); the SARIF path sets it from the stored row so alerts point at the real file
     # rather than a placeholder directory. Not part of the fingerprint.
     path: str | None = None
+    # What it's about when ``ref`` is only a label (a step's name, a job's id) that can change
+    # without the problem changing. Not part of the fingerprint either.
+    subject: str | None = None
 
     def as_row(
         self, *, repo_id: int, path: str | None = None, workflow_id: int | None = None

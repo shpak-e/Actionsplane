@@ -31,8 +31,8 @@ import type {
  */
 
 const repos: Repo[] = [
-  { id: 1, owner: "demo-org", name: "payments-api", default_branch: "main", watched: true, archived: false, block_regressions: false },
-  { id: 2, owner: "demo-org", name: "web-app", default_branch: "main", watched: true, archived: false, block_regressions: false },
+  { id: 1, owner: "demo-org", name: "payments-api", default_branch: "main", watched: true, archived: false, block_regressions: false, regression_error: null },
+  { id: 2, owner: "demo-org", name: "web-app", default_branch: "main", watched: true, archived: false, block_regressions: false, regression_error: null },
 ];
 
 const workflows: Workflow[] = [

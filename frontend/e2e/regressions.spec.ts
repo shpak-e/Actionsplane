@@ -122,13 +122,14 @@ test("a warning, and a check that couldn't run, are told apart from a block", as
       url: null,
       conclusion: null,
       regressions: [],
-      error: "The GitHub App can't post checks.",
+      updating: true, // a failed check is always due again
+      error: "GitHub answered 502: Bad Gateway",
     },
   ] satisfies RegressionCheck[];
   await openSecurity(page);
   await expect(panel(page).getByText("Warning", { exact: true })).toBeVisible();
   await expect(panel(page).getByText("Not checked")).toBeVisible();
-  await expect(panel(page)).toContainText("The GitHub App can't post checks.");
+  await expect(panel(page)).toContainText("GitHub answered 502: Bad Gateway. ActionsPlane keeps trying.");
   await expect(panel(page).getByText("Blocked")).toHaveCount(0);
 });
 
@@ -162,6 +163,7 @@ test("turning on blocking explains GitHub's own setting first", async ({ page, m
   await row.getByRole("button", { name: "Block instead" }).click();
   const dialog = page.getByRole("dialog", { name: /^Block pull requests in demo-org\/payments-api/ });
   await expect(dialog).toContainText("ActionsPlane regression check");
+  await expect(dialog).toContainText("choose your ActionsPlane GitHub App as its source");
   await expect(dialog).toContainText("while ActionsPlane is down");
   await expect(dialog.getByRole("link")).toHaveAttribute(
     "href",
@@ -174,6 +176,45 @@ test("turning on blocking explains GitHub's own setting first", async ({ page, m
   await row.getByRole("button", { name: "Only warn" }).click();
   await expect(row).toContainText("Warns");
   expect(sent).toEqual([{ enabled: true }, { enabled: false }]);
+});
+
+test("a repository whose pull requests can't be checked says why", async ({ page, mocks }) => {
+  const repos = mocks["GET /repos"] as object[];
+  const why = "The GitHub App can't post checks.";
+  mocks["GET /repos"] = [{ ...repos[0], regression_error: why }, repos[1]];
+  await openRepos(page);
+  await expect(page.getByRole("row", { name: /payments-api/ })).toContainText(`Not working: ${why}`);
+  await expect(page.getByRole("row", { name: /web-app/ })).not.toContainText("Not working");
+  await page.getByRole("row", { name: /payments-api/ }).getByRole("button", { name: "Block instead" }).click();
+  await expect(page.getByRole("dialog")).toContainText(why);
+});
+
+test("choosing a repository shows only its pull requests", async ({ page, mocks }) => {
+  mocks["GET /regressions"] = [check, { ...check, id: 90, repo_id: 2, name: "web-app", pr_number: 7 }];
+  await openSecurity(page);
+  await expect(panel(page)).toContainText("web-app#7");
+  await expect(panel(page)).toContainText("payments-api#42");
+  await page.getByRole("button", { name: "demo-org/web-app", exact: true }).click();
+  await expect(panel(page)).toContainText("web-app#7");
+  await expect(panel(page)).not.toContainText("payments-api#42");
+});
+
+test("Activity shows who accepted a regression and why", async ({ page, mocks }) => {
+  mocks["GET /audit-log"] = [
+    {
+      id: 1,
+      at: "2026-01-05T01:00:00Z",
+      actor: "token:ci-admin",
+      action: "regression.accept",
+      target: "demo-org/payments-api#42",
+      detail: { reason: "The vendor needs it", finding_type: "unpinned_action" },
+    },
+  ];
+  await page.goto("/");
+  await page.getByTitle(/^Activity —/).click();
+  const main = page.getByRole("main");
+  await expect(main).toContainText("token:ci-admin");
+  await expect(main).toContainText("The vendor needs it");
 });
 
 test("removing a repository that blocks warns about GitHub's required check", async ({ page, mocks }) => {

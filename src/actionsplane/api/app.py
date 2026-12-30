@@ -102,7 +102,13 @@ from actionsplane.audit.scorecard import build_scorecard
 from actionsplane.audit.service import audit_repo
 from actionsplane.config import get_settings
 from actionsplane.db.base import get_session, get_sessionmaker
-from actionsplane.db.models import Campaign, CampaignTarget, RegressionCheck, Repo
+from actionsplane.db.models import (
+    AcceptedRegression,
+    Campaign,
+    CampaignTarget,
+    RegressionCheck,
+    Repo,
+)
 from actionsplane.db.repository import (
     campaign_target_counts,
     campaign_verification,
@@ -357,16 +363,16 @@ async def list_regressions_endpoint(
     session: AsyncSession = Depends(get_session),
 ) -> list[RegressionCheckOut]:
     """Open PRs that bring back a fixed problem, or whose check couldn't be run."""
+    accepted = await regression_store.accepted_in_open(session)
     return [
-        await _regression_check_out(session, check, repo)
+        _regression_check_out(check, repo, accepted.get((repo.id, check.pr_number), {}))
         for check, repo in await regression_store.list_open(session)
     ]
 
 
-async def _regression_check_out(
-    session: AsyncSession, check: RegressionCheck, repo: Repo
+def _regression_check_out(
+    check: RegressionCheck, repo: Repo, accepted: dict[str, AcceptedRegression]
 ) -> RegressionCheckOut:
-    accepted = await regression_store.accepted_in(session, repo.id, check.pr_number)
     return RegressionCheckOut(
         id=check.id,
         repo_id=repo.id,
@@ -431,7 +437,8 @@ async def accept_regression_endpoint(
         check = await regression_store.request(session, repo.id, check.pr_number)
     await session.commit()
     await _queue_checks([check])
-    return await _regression_check_out(session, check, repo)
+    accepted = await regression_store.accepted_in(session, repo.id, check.pr_number)
+    return _regression_check_out(check, repo, accepted)
 
 
 @router.get("/repos/{repo_id}/workflows", response_model=list[WorkflowOut])

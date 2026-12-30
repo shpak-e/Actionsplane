@@ -5,12 +5,14 @@ Findings are matched one for one, so an old problem never hides a second, new on
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
+from operator import attrgetter
 
 from actionsplane.audit.findings import Finding
 from actionsplane.audit.pins import classify
-from actionsplane.models.enums import Severity
+from actionsplane.models.enums import FindingType, Severity
 
 _RANK = {severity: rank for rank, severity in enumerate(Severity)}
 
@@ -24,13 +26,23 @@ class Located:
 
     @property
     def subject(self) -> str | None:
-        """What it's about, without the action's version: moving an unpinned action from v4 to v5
-        is still the same problem."""
+        """What it's about, without labels that can change: moving an unpinned action from v4 to v5
+        is still the same problem, and so is renaming the step it's in."""
         ref = self.finding.ref
-        used = classify(ref) if ref else None
+        used = classify(ref) if ref and self.finding.subject is None else None
         if used is None or used.action is None:
-            return ref
+            return self.finding.subject or ref
         return f"{used.action}/{used.subpath or ''}"
+
+    @property
+    def exact(self) -> tuple:
+        """Equal for the very same problem."""
+        return (self.finding.finding_type, self.finding.ref, self.finding.subject)
+
+    @property
+    def similar(self) -> tuple:
+        """Equal for the same problem in another version or under another label."""
+        return (self.finding.finding_type, self.subject)
 
 
 def introduced(
@@ -41,42 +53,52 @@ def introduced(
     ``added`` and ``removed`` are the workflow files the change creates and deletes: a finding in a
     new file may have moved there from a deleted one.
     """
-    left = _distinct(head)
     known = _distinct(base)
 
     def same_place(new: Located, old: Located) -> bool:
         return new.path == old.path or (new.path in added and old.path in removed)
 
-    def same_ref(new: Located, old: Located) -> bool:
-        return new.finding.ref == old.finding.ref
-
-    def same_subject(new: Located, old: Located) -> bool:
+    def accounts_for(old: Located, new: Located) -> bool:
         # A tag swapped for a branch is a worse problem, not the old one.
         no_worse = _RANK[new.finding.severity] <= _RANK[old.finding.severity]
-        return new.subject == old.subject and no_worse
+        return no_worse and same_place(new, old)
+
+    # Broad permissions for a whole workflow covered each of its jobs, so giving them to some jobs
+    # instead is an improvement.
+    wide = [old for old in known if _is_broad(old) and old.finding.ref is None]
+    left = [
+        new
+        for new in _distinct(head)
+        if new.finding.ref is None
+        or not _is_broad(new)
+        or not any(accounts_for(old, new) for old in wide)
+    ]
 
     # Exact matches first, so a version bump can't use up the old finding of an untouched line.
-    rules: tuple[Callable[[Located, Located], bool], ...] = (same_ref, same_subject)
-    for same_problem in rules:
+    for key in (attrgetter("exact"), attrgetter("similar")):
+        candidates: dict[tuple, list[Located]] = defaultdict(list)
+        for old in known:
+            candidates[key(old)].append(old)
         unmatched = []
         for new in left:
-            for old in known:
-                if (
-                    new.finding.finding_type is old.finding.finding_type
-                    and same_place(new, old)
-                    and same_problem(new, old)
-                ):
-                    known.remove(old)
-                    break
-            else:
+            same = candidates[key(new)]
+            old = next((old for old in same if accounts_for(old, new)), None)
+            if old is None:
                 unmatched.append(new)
+            else:
+                same.remove(old)
         left = unmatched
+        known = [old for olds in candidates.values() for old in olds]
     return left
 
 
+def _is_broad(found: Located) -> bool:
+    return found.finding.finding_type is FindingType.BROAD_PERMISSIONS
+
+
 def _distinct(found: Iterable[Located]) -> list[Located]:
-    """One per file, type and reference: the same line twice is one finding."""
+    """One per file and exact problem: the same line twice is one finding."""
     seen: dict[tuple, Located] = {}
     for f in found:
-        seen.setdefault((f.path, f.finding.finding_type, f.finding.ref), f)
+        seen.setdefault((f.path, *f.exact), f)
     return list(seen.values())

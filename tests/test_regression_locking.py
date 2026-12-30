@@ -1,17 +1,26 @@
-"""Workers racing for the same regression check. SQLite runs one writer at a time, so this needs a
-migrated, empty Postgres: CI's migrations job provides one. Skipped everywhere else."""
+"""Regression checks on a real Postgres: workers that race, and the migration's data step. SQLite
+runs one writer at a time, so this needs a migrated, empty Postgres: CI's migrations job provides
+one. Skipped everywhere else."""
 
 from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
+import sys
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from actionsplane.db.models import AcceptedRegression, Installation, RegressionCheck, Repo
+from actionsplane.db.models import (
+    AcceptedRegression,
+    CampaignFinding,
+    Installation,
+    RegressionCheck,
+    Repo,
+)
 from actionsplane.regressions import store
 
 URL = os.environ.get("ACTIONSPLANE_TEST_POSTGRES_URL")
@@ -79,3 +88,70 @@ async def test_accepting_at_once_is_recorded_once(maker):
             return done
 
     assert sum(await asyncio.gather(*[accept(f"p{i}") for i in range(6)])) == 1
+
+
+async def test_prs_on_one_commit_post_one_at_a_time(maker):
+    """GitHub keeps one check per commit, so the second has to see what the first one saved."""
+    await _request(maker)
+    order = []
+
+    async def post(who: str) -> None:
+        async with maker() as s:
+            seen = await store.on_commit(s, 1, "abc")
+            order.append((who, [c.check_run_id for c in seen]))
+            await asyncio.sleep(0.2)
+            if not seen:
+                await s.execute(text("UPDATE regression_checks SET head_sha='abc', check_run_id=5"))
+            await s.commit()
+
+    await asyncio.gather(post("a"), post("b"))
+    assert [seen for _, seen in order] == [[], [5]]
+
+
+def _alembic(*args: str) -> None:
+    env = {**os.environ, "ACTIONSPLANE_DATABASE_URL": URL}
+    done = subprocess.run(
+        [sys.executable, "-m", "alembic", *args], env=env, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+
+
+async def test_upgrading_protects_what_campaigns_fixed_before(maker):
+    now = datetime.now(UTC)
+    await asyncio.to_thread(_alembic, "downgrade", "0017_campaign_targets_retry_at")
+    try:
+        async with maker() as s:
+            await s.execute(
+                text(
+                    "INSERT INTO campaigns (id, name, operation, status, created_at) "
+                    "VALUES (1, 'fix', 'pin-shas', 'completed', :now)"
+                ),
+                {"now": now},
+            )
+            for name, resolved in (("fixed", now), ("open", None)):
+                row = {"f": name, "now": now, "resolved": resolved}
+                await s.execute(
+                    text(
+                        "INSERT INTO audit_findings (repo_id, finding_type, severity, message, "
+                        "fingerprint, first_seen_at, last_seen_at, resolved_at) "
+                        "VALUES (1, 'unpinned_action', 'high', 'm', :f, :now, :now, :resolved)"
+                    ),
+                    row,
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO campaign_findings (campaign_id, repo_id, finding_type, "
+                        "severity, fingerprint) VALUES (1, 1, 'unpinned_action', 'high', :f)"
+                    ),
+                    row,
+                )
+            await s.commit()
+    finally:
+        await asyncio.to_thread(_alembic, "upgrade", "head")
+    async with maker() as s:
+        stmt = select(CampaignFinding.fingerprint, CampaignFinding.verified_at)
+        verified = {f: at is not None for f, at in await s.execute(stmt)}
+        for table in ("campaign_findings", "audit_findings", "campaigns"):
+            await s.execute(text(f"DELETE FROM {table}"))
+        await s.commit()
+    assert verified == {"fixed": True, "open": False}

@@ -67,6 +67,7 @@ class RepoOut(BaseModel):
     watched: bool
     archived: bool
     block_regressions: bool = False
+    regression_error: str | None = None  # why its pull requests can't be checked
 
 
 class RegressionBlockingIn(BaseModel):

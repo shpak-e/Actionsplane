@@ -1,6 +1,7 @@
 """the regression check on pull requests
 
-``repos.block_regressions`` makes the check fail instead of warn. ``campaign_findings.verified_at``
+``repos.block_regressions`` makes the check fail instead of warn, and ``repos.regression_error``
+says why a repo's pull requests can't be checked at all. ``campaign_findings.verified_at``
 remembers that a campaign's fix was confirmed even if the finding comes back; it's filled in for
 findings that are resolved today. Two tables: the check of each pull request, and the regressions
 an operator accepted.
@@ -29,6 +30,7 @@ def upgrade() -> None:
         "repos",
         sa.Column("block_regressions", sa.Boolean(), nullable=False, server_default=sa.false()),
     )
+    op.add_column("repos", sa.Column("regression_error", sa.Text(), nullable=True))
     op.add_column(
         "campaign_findings", sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True)
     )
@@ -58,6 +60,7 @@ def upgrade() -> None:
         sa.Column("blocking", sa.Boolean(), nullable=True),
         sa.Column("protected", JSONB(), nullable=True),
         sa.Column("regressions", JSONB(), nullable=True),
+        sa.Column("excused", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("checked_at", sa.DateTime(timezone=True), nullable=True),
         sa.UniqueConstraint("repo_id", "pr_number", name="uq_regression_check_pr"),
     )
@@ -79,4 +82,5 @@ def downgrade() -> None:
     op.drop_table("accepted_regressions")
     op.drop_table("regression_checks")
     op.drop_column("campaign_findings", "verified_at")
+    op.drop_column("repos", "regression_error")
     op.drop_column("repos", "block_regressions")

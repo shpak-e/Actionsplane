@@ -7,6 +7,8 @@ export interface Repo {
   archived: boolean;
   /** The regression check fails on a pull request instead of warning. */
   block_regressions: boolean;
+  /** Why this repo's pull requests can't be checked at all. */
+  regression_error: string | null;
 }
 
 export interface Regression {

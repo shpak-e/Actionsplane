@@ -50,7 +50,7 @@ def _emits(workflow: Workflow) -> list[dict[str, Any]]:
     for job in workflow.jobs.values():
         for step in job.steps:
             uses = (step.uses or "").split("@")[0]
-            with_ = step.with_ or {}
+            with_ = step.with_ if isinstance(step.with_, dict) else {}
             run = step.run or ""
             target = with_.get("repository") or with_.get("repo")
             target = str(target) if target else None
@@ -71,10 +71,13 @@ def _runner_labels(workflow: Workflow) -> list[str]:
     """Distinct ``runs-on`` labels across the workflow's jobs (for deprecation-radar matching)."""
     labels: set[str] = set()
     for job in workflow.jobs.values():
-        if isinstance(job.runs_on, str):
-            labels.add(job.runs_on)
-        elif isinstance(job.runs_on, list):
-            labels.update(str(x) for x in job.runs_on)
+        wanted = job.runs_on
+        if isinstance(wanted, dict):  # {group: ..., labels: ...}
+            wanted = wanted.get("labels")
+        if isinstance(wanted, str):
+            labels.add(wanted)
+        elif isinstance(wanted, list):
+            labels.update(str(x) for x in wanted)
     return sorted(labels)
 
 

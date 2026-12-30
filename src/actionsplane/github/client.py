@@ -46,7 +46,7 @@ _OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 def _check_owner_repo(owner: str, repo: str) -> None:
     for seg, kind in ((owner, "owner"), (repo, "repo")):
-        if not _OWNER_REPO_RE.match(seg):
+        if not _OWNER_REPO_RE.match(seg) or seg in (".", ".."):
             raise ValueError(f"invalid {kind} segment {seg!r}")
 
 
@@ -140,12 +140,22 @@ _MAX_RATE_LIMIT_WAIT = timedelta(hours=1)
 _DEFAULT_RATE_LIMIT_WAIT = timedelta(minutes=1)
 
 
+class RateLimitLowError(Exception):
+    """The installation's hourly requests are nearly used up; ``until`` is when they refill."""
+
+    def __init__(self, until: datetime) -> None:
+        super().__init__("GitHub's hourly limit is nearly used up")
+        self.until = until
+
+
 def rate_limited_until(exc: Exception) -> datetime | None:
-    """When to try again if GitHub refused a call because of a rate limit; None for anything else.
+    """When to try again if a call ran into a rate limit; None for anything else.
 
     A 403 is also how GitHub refuses a missing permission, so one only counts as a rate limit when
     the response says so (its headers, or its message for a secondary limit).
     """
+    if isinstance(exc, RateLimitLowError):
+        return exc.until
     if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code not in (403, 429):
         return None
     headers, now = exc.response.headers, datetime.now(UTC)
@@ -187,7 +197,8 @@ def failure_reason(exc: Exception) -> str:
         return "couldn't reach GitHub"
     # Ours: raised with a message for people. Anything else is a bug or the database, and its text
     # can hold SQL or addresses.
-    if type(exc) in (RuntimeError, ValueError, PermissionError, NotImplementedError):
+    ours = (RuntimeError, ValueError, PermissionError, NotImplementedError, RateLimitLowError)
+    if type(exc) in ours:
         return str(exc)[:500]
     return f"unexpected error ({type(exc).__name__}), see the worker's log"
 
@@ -223,6 +234,16 @@ class GitHubClient:
     def rate_budget(self) -> RateBudget:
         """Immutable snapshot of the last-observed rate-limit budget for this client's token."""
         return self._cache.rate_budget
+
+    def leave_reserve(self) -> None:
+        """Raise ``RateLimitLowError`` if only the reserve for webhooks and sweeps is left."""
+        budget = self.rate_budget
+        if (
+            budget.below(get_settings().rate_limit_floor)
+            and budget.reset_at is not None
+            and budget.reset_at > datetime.now(UTC)
+        ):
+            raise RateLimitLowError(budget.reset_at)
 
     def _note_rate_headers(self, headers: httpx.Headers) -> None:
         """Record the X-RateLimit-* headers, ignoring absent/garbled values."""
@@ -477,16 +498,27 @@ class GitHubClient:
         resp.raise_for_status()
         return resp.text.strip()
 
-    async def is_immutable_release(self, owner: str, repo: str, tag: str) -> bool:
+    async def is_immutable_release(
+        self, owner: str, repo: str, tag: str, *, strict: bool = False
+    ) -> bool:
         """True if ``tag`` is a GitHub *immutable release* (GA 2025-10) — a tamper-proof tag.
 
         Authoritative signal: the release object's ``immutable`` boolean (releases-by-tag endpoint).
         A tag with no release (404) is not immutable. Any other error is treated as "not proven
-        immutable" so a transient failure never downgrades the audit into a false all-clear.
+        immutable" so a transient failure never downgrades the audit into a false all-clear. The
+        audit looks again in a few hours; a caller that doesn't can ask with ``strict`` to have a
+        failure that may pass raised.
         """
         try:
-            data = await self._get_json(f"{self._repo(owner, repo)}/releases/tags/{quote(tag)}")
-        except httpx.HTTPError:  # incl. HTTPStatusError: 404 = no such release
+            url = f"{self._repo(owner, repo)}/releases/tags/{quote(tag)}"
+        except ValueError:  # a workflow can say anything; no repo has this name
+            return False
+        try:
+            data = await self._get_json(url)
+        except httpx.HTTPError as exc:  # incl. HTTPStatusError: 404 = no such release
+            refused = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500
+            if strict and (not refused or rate_limited_until(exc)):
+                raise
             return False
         return isinstance(data, dict) and data.get("immutable") is True
 
