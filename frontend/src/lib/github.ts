@@ -14,6 +14,11 @@ export function runUrl(repo: Repo, run: Run): string {
   return `${repoUrl(repo)}/actions/runs/${run.id}`;
 }
 
+/** Where a required check is set up for a repo. */
+export function rulesUrl(repo: Repo): string {
+  return `${repoUrl(repo)}/settings/rules`;
+}
+
 /** GitHub renders a job's logs at this path. */
 export function jobLogUrl(repo: Repo, run: Run, job: Job): string {
   return `${repoUrl(repo)}/actions/runs/${run.id}/job/${job.id}`;

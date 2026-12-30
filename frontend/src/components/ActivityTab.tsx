@@ -18,7 +18,7 @@ import type { AuditLogEntry } from "../types";
 /** Group an action ("campaign.apply") into a category for the icon/colour + filter chips. */
 function category(action: string): string {
   const head = action.split(".")[0];
-  if (head === "sarif" || head === "audit") return "audit";
+  if (head === "sarif" || head === "audit" || head === "regression") return "audit";
   if (head === "template" || head === "binding") return "drift";
   if (head === "governance") return "governance";
   if (head === "notification") return "notification";
@@ -43,6 +43,9 @@ const ACTION_LABEL: Record<string, string> = {
   "campaign.pr": "Opened campaign PR",
   "campaign.retry": "Retried failed campaign repos",
   "campaign.stop": "Stopped campaign",
+  "regression.accept": "Accepted a regression",
+  "regression.block": "Made the regression check block",
+  "regression.warn": "Made the regression check only warn",
   "notification.create": "Added alert channel",
   "notification.update": "Updated alert channel",
   "notification.delete": "Removed alert channel",
@@ -173,6 +176,9 @@ export function ActivityTab() {
                     <span className="activity-action">{actionLabel(e.action)}</span>
                     {e.target && <span className="activity-target mono">{e.target}</span>}
                   </div>
+                  {typeof e.detail?.reason === "string" && (
+                    <div className="activity-reason">“{e.detail.reason}”</div>
+                  )}
                   <div className="activity-meta">
                     <span className="activity-actor">{e.actor}</span>
                     <span className="activity-sep">·</span>

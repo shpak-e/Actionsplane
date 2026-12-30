@@ -66,6 +66,63 @@ class RepoOut(BaseModel):
     default_branch: str
     watched: bool
     archived: bool
+    block_regressions: bool = False
+
+
+class RegressionBlockingIn(BaseModel):
+    enabled: bool
+
+
+class AcceptedOut(BaseModel):
+    """Who let a regression through, and why."""
+
+    model_config = {"from_attributes": True}
+
+    accepted_by: str
+    accepted_at: datetime
+    reason: str
+
+
+class RegressionOut(BaseModel):
+    fingerprint: str
+    finding_type: str
+    severity: str
+    path: str
+    ref: str | None = None
+    message: str
+    accepted: AcceptedOut | None = None
+
+
+class RegressionCheckOut(BaseModel):
+    """The regression check of one open pull request."""
+
+    id: int
+    repo_id: int
+    owner: str
+    name: str
+    pr_number: int
+    title: str | None = None
+    url: str | None = None
+    blocking: bool
+    conclusion: str | None = None  # success | neutral (warned) | failure (blocked)
+    checked_at: datetime | None = None
+    updating: bool = False  # it's about to run again, so the rest may be out of date
+    error: str | None = None  # why the last try didn't work
+    regressions: list[RegressionOut] = []
+
+
+class AcceptRegressionIn(BaseModel):
+    fingerprint: str
+    reason: str
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_given(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("a reason is required")
+        if len(v) > 1000:
+            raise ValueError("the reason can be at most 1000 characters")
+        return v.strip()
 
 
 # owner/name land in GitHub API paths and git refs, so constrain to the charset GitHub actually

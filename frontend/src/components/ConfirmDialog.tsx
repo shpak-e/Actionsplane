@@ -14,6 +14,7 @@ export function ConfirmDialog({
   confirmLabel,
   busyLabel,
   busy,
+  confirmDisabled = false,
   error,
   onConfirm,
   onCancel,
@@ -23,6 +24,8 @@ export function ConfirmDialog({
   confirmLabel: string;
   busyLabel: string;
   busy: boolean;
+  /** Something in the dialog still has to be filled in. */
+  confirmDisabled?: boolean;
   error: Error | null;
   onConfirm: () => void;
   onCancel: () => void;
@@ -69,7 +72,7 @@ export function ConfirmDialog({
         <button ref={cancelRef} className="btn" onClick={onCancel} disabled={busy}>
           Cancel
         </button>
-        <button className="btn danger-solid" onClick={onConfirm} disabled={busy}>
+        <button className="btn danger-solid" onClick={onConfirm} disabled={busy || confirmDisabled}>
           {busy ? busyLabel : confirmLabel}
         </button>
       </div>

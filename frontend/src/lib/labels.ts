@@ -43,3 +43,15 @@ export const targetStatusLabel = (status: string) => TARGET_STATUS_LABEL[status]
 export function operationLabel(op: string): string {
   return OPERATION_LABEL[op] ?? op.replace(/-/g, " ");
 }
+
+const FINDING_TYPE_LABEL: Record<string, string> = {
+  unpinned_action: "Unpinned action",
+  missing_permissions: "No permissions set",
+  broad_permissions: "Broad permissions",
+  deprecated_action: "Deprecated action",
+  missing_concurrency: "No concurrency setting",
+  unreadable_workflow: "Couldn't be checked",
+};
+
+export const findingTypeLabel = (type: string) =>
+  FINDING_TYPE_LABEL[type] ?? type.replace(/_/g, " ");

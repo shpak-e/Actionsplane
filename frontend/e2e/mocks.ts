@@ -31,8 +31,8 @@ import type {
  */
 
 const repos: Repo[] = [
-  { id: 1, owner: "demo-org", name: "payments-api", default_branch: "main", watched: true, archived: false },
-  { id: 2, owner: "demo-org", name: "web-app", default_branch: "main", watched: true, archived: false },
+  { id: 1, owner: "demo-org", name: "payments-api", default_branch: "main", watched: true, archived: false, block_regressions: false },
+  { id: 2, owner: "demo-org", name: "web-app", default_branch: "main", watched: true, archived: false, block_regressions: false },
 ];
 
 const workflows: Workflow[] = [
@@ -283,6 +283,7 @@ export const responses: Record<string, unknown> = {
   "GET /findings": { items: findings, total: findings.length },
   "GET /audit/scorecard": scorecard,
   "GET /drift": drift,
+  "GET /regressions": [],
   "GET /templates": templates,
   "GET /deprecations/radar": radar,
   "GET /advisories/watch": advisories,

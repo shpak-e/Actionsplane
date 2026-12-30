@@ -1,0 +1,228 @@
+"""Which pull requests need their regression check run, and what the last one said.
+
+A check is due while ``requests`` is ahead of ``handled``. Whoever wants one asks for it here; a
+worker claims it, runs it and marks the requests it saw as handled. That keeps three promises:
+
+- nothing is lost: a request outlives a crashed worker, a failed GitHub call and a lost queue job;
+- one check per PR runs at a time, so an older answer can't land on top of a newer one;
+- a push or a setting that changes during a check makes it run once more.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import ColumnElement, and_, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from actionsplane.db.models import (
+    AcceptedRegression,
+    CampaignFinding,
+    CampaignTarget,
+    RegressionCheck,
+    Repo,
+)
+from actionsplane.models.enums import TargetStatus
+
+# How long one check may take, and when a worker that holds one is assumed dead.
+CHECK_TIMEOUT = 240  # seconds
+CLAIM_TTL = CHECK_TIMEOUT + 60
+
+_FIRST_RETRY = 15  # seconds, doubled after every failure in a row
+_MAX_RETRY = 3600
+
+
+async def protected_types(session: AsyncSession, repo_ids: Iterable[int]) -> dict[int, list[str]]:
+    """Per repo, the finding types that can regress: a campaign's PR was merged there, and an audit
+    confirmed that it closed a finding of that type."""
+    stmt = (
+        select(CampaignFinding.repo_id, CampaignFinding.finding_type)
+        .join(
+            CampaignTarget,
+            and_(
+                CampaignTarget.campaign_id == CampaignFinding.campaign_id,
+                CampaignTarget.repo_id == CampaignFinding.repo_id,
+            ),
+        )
+        .where(
+            CampaignFinding.verified_at.is_not(None),
+            CampaignTarget.status == TargetStatus.PR_MERGED.value,
+        )
+        .distinct()
+    )
+    found: dict[int, list[str]] = {repo_id: [] for repo_id in repo_ids}
+    for repo_id, finding_type in await session.execute(stmt):
+        if repo_id in found:
+            found[repo_id].append(finding_type)
+    return {repo_id: sorted(types) for repo_id, types in found.items()}
+
+
+async def request(session: AsyncSession, repo_id: int, pr_number: int) -> RegressionCheck:
+    """Ask for a PR's check to be run (again). The caller commits, then queues it."""
+    insert = sqlite_insert if session.bind.dialect.name == "sqlite" else pg_insert
+    stmt = insert(RegressionCheck).values(
+        repo_id=repo_id, pr_number=pr_number, open=True, requests=1, handled=0, attempts=0
+    )
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["repo_id", "pr_number"],
+        set_={
+            "open": True,
+            "requests": RegressionCheck.requests + 1,
+            "attempts": 0,
+            "retry_at": None,
+        },
+    ).returning(RegressionCheck)
+    options = {"populate_existing": True}
+    return (await session.scalars(stmt, execution_options=options)).one()
+
+
+async def request_all_open(session: AsyncSession, repo_id: int) -> list[RegressionCheck]:
+    """Ask again for every open PR of a repo, because a setting changed."""
+    stmt = select(RegressionCheck.pr_number).where(
+        RegressionCheck.repo_id == repo_id, RegressionCheck.open.is_(True)
+    )
+    return [await request(session, repo_id, n) for n in (await session.scalars(stmt)).all()]
+
+
+async def request_stale(
+    session: AsyncSession, repo: Repo, pulls: list[dict], protected: list[str]
+) -> list[RegressionCheck]:
+    """Given a repo's open PRs on GitHub: ask for the checks that are missing or whose answer may
+    have changed, and close the ones whose PR isn't open any more."""
+    stmt = select(RegressionCheck).where(RegressionCheck.repo_id == repo.id)
+    known = {c.pr_number: c for c in (await session.scalars(stmt)).all() if c.open}
+    stale = []
+    for pull in pulls:
+        check = known.pop(pull["number"], None)
+        if check is None or (
+            check.requests == check.handled  # otherwise it's already on its way
+            and (
+                check.error is not None
+                or check.head_sha != pull["head"]["sha"]
+                or check.base_ref != pull["base"]["ref"]
+                or check.blocking != repo.block_regressions
+                or check.protected != protected
+            )
+        ):
+            stale.append(await request(session, repo.id, pull["number"]))
+    for number in known:
+        await close(session, repo.id, number)
+    return stale
+
+
+async def close(session: AsyncSession, repo_id: int, pr_number: int) -> None:
+    """The PR was merged or closed: nothing to check until it's reopened."""
+    await session.execute(
+        update(RegressionCheck)
+        .where(RegressionCheck.repo_id == repo_id, RegressionCheck.pr_number == pr_number)
+        .values(open=False)
+    )
+
+
+def _due(now: datetime) -> ColumnElement[bool]:
+    return and_(
+        RegressionCheck.open.is_(True),
+        RegressionCheck.requests > RegressionCheck.handled,
+        or_(RegressionCheck.retry_at.is_(None), RegressionCheck.retry_at <= now),
+        or_(RegressionCheck.claimed_until.is_(None), RegressionCheck.claimed_until <= now),
+    )
+
+
+async def list_due(session: AsyncSession) -> list[RegressionCheck]:
+    stmt = select(RegressionCheck).where(_due(datetime.now(UTC))).order_by(RegressionCheck.id)
+    return list((await session.scalars(stmt)).all())
+
+
+async def claim(session: AsyncSession, check_id: int) -> RegressionCheck | None:
+    """Take a check that is due; None if it isn't, or another worker has it. Commits."""
+    now = datetime.now(UTC)
+    stmt = (
+        update(RegressionCheck)
+        .where(RegressionCheck.id == check_id, _due(now))
+        .values(claimed_until=now + timedelta(seconds=CLAIM_TTL))
+        .returning(RegressionCheck)
+        .execution_options(synchronize_session=False, populate_existing=True)
+    )
+    check = (await session.scalars(stmt)).one_or_none()
+    await session.commit()
+    return check
+
+
+async def finish(session: AsyncSession, claimed: RegressionCheck, **result) -> None:
+    """Save a finished check. Requests that came in meanwhile keep it due. Commits."""
+    await session.execute(
+        update(RegressionCheck)
+        .where(RegressionCheck.id == claimed.id)
+        .values(
+            handled=claimed.requests,
+            attempts=0,
+            retry_at=None,
+            claimed_until=None,
+            **{"error": None, **result},
+        )
+    )
+    await session.commit()
+
+
+async def postpone(
+    session: AsyncSession, claimed: RegressionCheck, *, error: str, until: datetime | None
+) -> None:
+    """Try a failed check again later: at ``until``, or a little later after every failure."""
+    wait = timedelta(seconds=min(_FIRST_RETRY * 2 ** min(claimed.attempts, 10), _MAX_RETRY))
+    await session.execute(
+        update(RegressionCheck)
+        .where(RegressionCheck.id == claimed.id)
+        .values(
+            attempts=RegressionCheck.attempts + 1,
+            retry_at=until or datetime.now(UTC) + wait,
+            claimed_until=None,
+            error=error,
+        )
+    )
+    await session.commit()
+
+
+async def accept(
+    session: AsyncSession, check: RegressionCheck, *, fingerprint: str, reason: str, actor: str
+) -> bool:
+    """Let one regression through in one PR. False if it already was."""
+    insert = sqlite_insert if session.bind.dialect.name == "sqlite" else pg_insert
+    stmt = (
+        insert(AcceptedRegression)
+        .values(
+            repo_id=check.repo_id,
+            pr_number=check.pr_number,
+            fingerprint=fingerprint,
+            reason=reason,
+            accepted_by=actor,
+            accepted_at=datetime.now(UTC),
+        )
+        .on_conflict_do_nothing(index_elements=["repo_id", "pr_number", "fingerprint"])
+        .returning(AcceptedRegression.id)
+    )
+    return (await session.execute(stmt)).first() is not None
+
+
+async def accepted_in(
+    session: AsyncSession, repo_id: int, pr_number: int
+) -> dict[str, AcceptedRegression]:
+    """The regressions an operator accepted in this PR, by fingerprint."""
+    stmt = select(AcceptedRegression).where(
+        AcceptedRegression.repo_id == repo_id, AcceptedRegression.pr_number == pr_number
+    )
+    return {a.fingerprint: a for a in (await session.scalars(stmt)).all()}
+
+
+async def list_open(session: AsyncSession) -> list[tuple[RegressionCheck, Repo]]:
+    """Open PRs of watched repos whose check found something or couldn't be run, newest first."""
+    stmt = (
+        select(RegressionCheck, Repo)
+        .join(Repo, Repo.id == RegressionCheck.repo_id)
+        .where(RegressionCheck.open.is_(True), Repo.watched.is_(True))
+        .order_by(RegressionCheck.checked_at.desc(), RegressionCheck.id.desc())
+    )
+    rows = (await session.execute(stmt)).all()
+    return [(check, repo) for check, repo in rows if check.regressions or check.error]

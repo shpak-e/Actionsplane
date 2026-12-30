@@ -21,6 +21,8 @@ import httpx
 from arq import Retry, cron
 from arq.connections import RedisSettings
 from arq.worker import func
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from actionsplane.audit.advisory_watch import advisory_rows, poll_advisories
 from actionsplane.audit.advisory_watch import scan_fleet as advisory_scan_fleet
@@ -29,7 +31,7 @@ from actionsplane.audit.sarif_service import upload_repo_sarif
 from actionsplane.audit.service import audit_repo
 from actionsplane.config import get_settings
 from actionsplane.db.base import get_sessionmaker
-from actionsplane.db.models import WorkflowRun
+from actionsplane.db.models import RegressionCheck, WorkflowRun
 from actionsplane.db.repository import (
     beat_worker_heartbeat,
     claim_lease,
@@ -63,8 +65,10 @@ from actionsplane.ingestor import events
 from actionsplane.models.enums import DriftSeverity
 from actionsplane.notifications import Alert, dispatch_many
 from actionsplane.observability import continue_trace, setup_tracing
+from actionsplane.regressions import service as regressions
+from actionsplane.regressions import store as regression_store
 from actionsplane.sync.concurrency import bounded_gather
-from actionsplane.sync.queue import wake_campaign_lanes
+from actionsplane.sync.queue import queue_regression_checks, wake_campaign_lanes
 
 log = logging.getLogger(__name__)
 
@@ -205,8 +209,11 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
     sessionmaker = get_sessionmaker()
     live: list[tuple[str, dict[str, Any]]] = []  # published only after the commit
     alerts: list[Alert] = []  # likewise
+    checks: list[RegressionCheck] = []  # likewise
     async with sessionmaker() as session:
-        if event == "workflow_run":
+        if event in ("pull_request", "check_run", "check_suite"):
+            checks = await _note_pull_request(session, event, payload)
+        elif event == "workflow_run":
             repo = events.normalize_repo(payload)
             installation_id = (payload.get("installation") or {}).get("id")
             if installation_id is not None:
@@ -262,7 +269,104 @@ async def _process_event(ctx: dict, event: str, payload: dict[str, Any]) -> str:
     if alerts:
         async with sessionmaker() as session:
             await dispatch_many(session, alerts)
+    await _start_checks(ctx, checks)
     return event
+
+
+# What changes the answer of a regression check. "edited" covers a new base branch.
+_CHECKED_ACTIONS = frozenset({"opened", "reopened", "synchronize", "edited"})
+
+
+async def _note_pull_request(
+    session: AsyncSession, event: str, payload: dict[str, Any]
+) -> list[RegressionCheck]:
+    """Ask for the regression checks a webhook calls for. Returns them, to start after the commit.
+
+    Only the PR's number is taken from the event, because events can arrive out of order: the check
+    asks GitHub what the PR looks like now.
+    """
+    repo = await get_repo(session, payload["repository"]["id"])
+    if repo is None or not repo.watched:
+        return []
+    if event == "pull_request":
+        number, action = payload["pull_request"]["number"], payload.get("action")
+        if action == "closed":
+            await regression_store.close(session, repo.id, number)
+        elif action in _CHECKED_ACTIONS:
+            return [await regression_store.request(session, repo.id, number)]
+        return []
+    # Someone pressed "Re-run" on GitHub. A PR from a fork isn't named there, so go by the commit.
+    head_sha = payload[event]["head_sha"]
+    stmt = select(RegressionCheck.pr_number).where(
+        RegressionCheck.repo_id == repo.id, RegressionCheck.head_sha == head_sha
+    )
+    numbers = (await session.scalars(stmt)).all()
+    return [await regression_store.request(session, repo.id, n) for n in numbers]
+
+
+async def _start_checks(ctx: dict, checks: list[RegressionCheck]) -> None:
+    try:
+        await queue_regression_checks(checks, ctx["redis"])
+    except Exception:  # they are saved as due, so the pump starts them within a minute
+        log.warning("couldn't queue regression checks", exc_info=True)
+
+
+async def regression_check(ctx: dict, check_id: int) -> None:
+    """Run the regression check of one pull request."""
+    async with regressions.github_http() as http:
+        await regressions.run(check_id, http, {})
+
+
+async def regression_pump(ctx: dict) -> int:
+    """Every minute: start the checks that are due and not running (a retry, a lost job, a worker
+    that died). Returns how many."""
+    async with get_sessionmaker()() as session:
+        due = await regression_store.list_due(session)
+    await _start_checks(ctx, due)
+    return len(due)
+
+
+async def reconcile_regressions(ctx: dict) -> int:
+    """Every 5 minutes: find open PRs whose check is missing or out of date, because a webhook got
+    lost or because what it depends on changed (a campaign finished, a setting). Returns how many.
+    """
+    settings = get_settings()
+    if not settings.github_app_id or not settings.github_app_private_key_path:
+        return 0
+    async with _sweep_lease(
+        "regressions", ttl_seconds=_RECONCILE_LEASE_TTL, heartbeat_seconds=_RECONCILE_HEARTBEAT
+    ) as held:
+        if not held:
+            return 0
+        sessionmaker = get_sessionmaker()
+        gate = RateGate(settings.rate_limit_floor)
+        async with sessionmaker() as session:
+            repos = await list_repos(session, watched_only=True)
+            protected = await regression_store.protected_types(session, [r.id for r in repos])
+
+        async def one(repo, http, tokens: TokenCache) -> list[RegressionCheck]:
+            if gate.tripped:
+                return []
+            gh = await regressions.client(repo, http, tokens)
+            if not regressions.can_post(gh):
+                return []
+            pulls = await gh.list_open_pulls(repo.owner, repo.name)
+            gate.note(gh)
+            async with sessionmaker() as session:
+                stale = await regression_store.request_stale(
+                    session, repo, pulls, protected[repo.id]
+                )
+                await session.commit()
+            return stale
+
+        async with regressions.github_http() as http:
+            tokens: TokenCache = {}
+            found = await bounded_gather(
+                [one(r, http, tokens) for r in repos], limit=settings.fetch_concurrency
+            )
+        stale = [check for checks in found for check in checks]
+        await _start_checks(ctx, stale)
+        return len(stale)
 
 
 async def reconcile(ctx: dict) -> int:
@@ -270,7 +374,7 @@ async def reconcile(ctx: dict) -> int:
     refresh the status of campaign PRs that aren't merged yet.
 
     Runs every ``poll_interval_seconds`` to recover from any dropped webhook deliveries. Campaign
-    PRs are only ever polled: the App doesn't subscribe to ``pull_request`` events.
+    PRs are only ever polled.
     Upserts are idempotent, so re-ingesting an already-seen run is a no-op. Returns the
     number of runs reconciled. No-ops cleanly if the GitHub App isn't configured yet.
     Lease-guarded (single-flight across replicas) and rate-budget-gated.
@@ -675,6 +779,8 @@ class WorkerSettings:
     functions: ClassVar[list] = [
         process_event,
         audit_repo_task,
+        # keep_result=0 for the same reason as below: a check that failed must be able to run again.
+        func(regression_check, keep_result=0, timeout=900),
         # keep_result=0: arq refuses a job id whose result is still stored, so a lane couldn't be
         # started again for an hour. wake_campaign_lanes covers the results arq stores regardless.
         func(
@@ -685,7 +791,9 @@ class WorkerSettings:
     ]
     cron_jobs: ClassVar[list] = [
         cron(campaign_pump, minute=set(range(60))),  # every minute: due campaign work
+        cron(regression_pump, minute=set(range(60))),  # every minute: due regression checks
         cron(reconcile, minute=set(range(0, 60, 5))),  # every 5 min
+        cron(reconcile_regressions, minute=set(range(2, 60, 5))),  # every 5 min, after reconcile
         # minute={0} is load-bearing: arq treats an omitted minute as "every minute", so without
         # it the fleet audit re-fired 60x per window (review 2026-11, P0 #1).
         cron(audit_all, hour=set(range(0, 24, 6)), minute={0}),  # every 6 h: org-wide audit

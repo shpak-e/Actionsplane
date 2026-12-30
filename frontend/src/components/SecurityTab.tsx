@@ -4,6 +4,7 @@ import { api } from "../api";
 import { useRepos } from "../hooks/useRepos";
 import { EmptyState, ErrorBanner, IconShield, ScoreRing, SeverityPill, TableSkeleton } from "./ui";
 import { FindingFix } from "./FindingFix";
+import { RegressionsPanel } from "./RegressionsPanel";
 import type { Finding } from "../types";
 
 const PAGE_SIZE = 100;
@@ -85,6 +86,8 @@ export function SecurityTab({
           </select>
         </label>
       </div>
+
+      <RegressionsPanel repoId={repoId} />
 
       {scorecard && (
         <div className="card scorecard">

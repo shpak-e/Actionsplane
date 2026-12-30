@@ -7,12 +7,14 @@ event for the worker. Connection pooling is handled by arq; we open a pool lazil
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 
 from arq import create_pool
 from arq.connections import ArqRedis, RedisSettings
 from arq.constants import result_key_prefix
 
 from actionsplane.config import get_settings
+from actionsplane.db.models import RegressionCheck
 from actionsplane.observability import inject_context
 
 _pool: ArqRedis | None = None
@@ -56,3 +58,17 @@ async def wake_campaign_lanes(pool: ArqRedis | None = None) -> None:
         await pool.delete(*[result_key_prefix + job_id for job_id in job_ids])
         for lane, job_id in enumerate(job_ids):
             await pool.enqueue_job("campaign_lane", lane, _job_id=job_id)
+
+
+async def queue_regression_checks(
+    checks: Iterable[RegressionCheck], pool: ArqRedis | None = None
+) -> None:
+    """Start due checks now. Losing this is harmless: ``worker.regression_pump`` looks every minute.
+
+    The job id lets a check that is still waiting for a worker be queued only once.
+    """
+    for check in checks:
+        async with asyncio.timeout(WAKE_TIMEOUT):
+            pool = pool or await get_pool()
+            job_id = f"regression-check:{check.id}:{check.requests}:{check.attempts}"
+            await pool.enqueue_job("regression_check", check.id, _job_id=job_id)
